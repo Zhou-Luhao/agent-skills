@@ -987,6 +987,11 @@ body{margin:0;background:var(--bg);color:var(--ink);
 .moves li{margin:0 0 2px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:16px;
   padding:18px 20px;min-width:0}
+/* A card whose body is a single chart fills the row height, so the chart
+   centres in the space the taller neighbour leaves instead of hugging the
+   title and leaving a gap at the bottom. */
+.card.card-center{display:flex;flex-direction:column}
+.card.card-center>.gauges{flex:1}
 .card-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 14px;
   font-size:18px;font-weight:700;color:var(--ink);line-height:1.3}
 .card-title .t{white-space:nowrap}
@@ -1021,7 +1026,8 @@ body{margin:0;background:var(--bg);color:var(--ink);
 .hero-score .grade{margin-top:6px;font-size:15px;font-weight:700}
 /* gauges */
 .gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.gauge{text-align:center;padding:0 10px;border-right:1px solid var(--border)}
+.gauge{text-align:center;padding:0 10px;border-right:1px solid var(--border);
+  display:flex;flex-direction:column;justify-content:center}
 .gauge:last-child{border-right:0}
 .gauge .name{margin-top:10px;font-size:14px;font-weight:700;color:var(--ink)}
 .gauge .spark{margin:10px auto 0;max-width:180px}
@@ -1424,7 +1430,8 @@ def _gauges_card(report: dict) -> str:
                insights.grade(activity_v), notes[2]),
     ]
     return _card("今日总览" if is_daily else "本期总览",
-                 '<div class="gauges">%s</div>' % "".join(gauges), color=GREEN)
+                 '<div class="gauges">%s</div>' % "".join(gauges), color=GREEN,
+                 extra="card-center")
 
 
 

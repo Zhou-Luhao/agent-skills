@@ -253,6 +253,11 @@ class HtmlTest(unittest.TestCase):
         self.assertIn("↑ 21", render._score_note(78, 57))       # 整数不补 .0
         self.assertIn("→ 0", render._score_note(64, 64))
 
+    def test_gauge_card_centres_its_chart(self):
+        """环卡只有一张图：它要在卡片剩余高度里居中，而不是贴住标题。"""
+        for report in (_daily(), _weekly()):
+            self.assertIn('class="card card-center"', render.render_html(report))
+
     def test_weekly_gauge_notes_show_the_fraction(self):
         report = _weekly_with_previous()
         report["comparison"]["deltas"] = {"readiness_score": -0.4,
