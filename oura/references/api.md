@@ -117,7 +117,7 @@ agent 环境里 `http.server` 起的监听随进程结束即消失，且沙箱�
 
 - **daily_sleep**：`score`、`day`、`contributors`（deep_sleep/efficiency/latency/rem_sleep/restfulness/timing/total_sleep，各 1–100）
 - **daily_readiness**：`score`、`day`、`temperature_deviation`(℃)、`temperature_trend_deviation`、`contributors`（activity_balance/body_temperature/hrv_balance/previous_day_activity/previous_night/recovery_index/resting_heart_rate/sleep_balance/sleep_regularity）
-- **daily_activity**：`score`、`steps`、`active_calories`/`total_calories`/`target_calories`、`high/medium/low_activity_time`（秒）、`sedentary_time`、`non_wear_time`、`inactivity_alerts`、`equivalent_walking_distance`（米）、`contributors`（meet_daily_targets/move_every_hour/recovery_time/stay_active/training_frequency/training_volume）
+- **daily_activity**：`score`、`steps`、`active_calories`/`total_calories`/`target_calories`、`high/medium/low_activity_time`（秒）、`sedentary_time`、`non_wear_time`、`inactivity_alerts`、`equivalent_walking_distance`（米）、`target_meters`（每日活动目标，米）、`meters_to_target`（距目标剩余米数）、`contributors`（meet_daily_targets/move_every_hour/recovery_time/stay_active/training_frequency/training_volume）
 - **daily_spo2**：`spo2_percentage`、`breathing_disturbance_index`
 - **daily_stress**：`stress_high`、`recovery_high`（**秒**）、`day_summary`（`restored`/`normal`/`stressful`）——**没有「正常时长」字段**
 

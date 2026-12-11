@@ -175,6 +175,23 @@ def _report_is_empty(report: dict) -> bool:
     return len(report.get("missing_days") or []) >= len(days)
 
 
+# The daily report's 「近 7 天趋势」 and 「与昨天变化」 need the six days before
+# the anchor. Only the day-keyed score families are fetched for that window:
+# heart rate (5-minute series) is only ever needed for the anchor day itself.
+TREND_ENDPOINTS = ["daily_sleep", "daily_readiness", "daily_activity", "daily_spo2", "sleep"]
+
+
+def _ensure_daily_context(anchor: datetime.date) -> None:
+    """Make sure the trailing ``aggregate.TREND_DAYS`` window is in the cache."""
+    start = anchor - datetime.timedelta(days=aggregate.TREND_DAYS - 1)
+    try:
+        _ensure_data(TREND_ENDPOINTS, start, anchor)
+    except ApiError:
+        # The trend is context, not the report: a failed look-back must not
+        # stop the day itself from rendering.
+        pass
+
+
 def _no_data_message(span: str) -> None:
     print("所选窗口无数据：%s" % span, file=sys.stderr)
     print("可能原因：戒指尚未同步（睡眠数据需要打开 Oura App 才会同步）、"
@@ -443,6 +460,8 @@ def _cmd_report(args: argparse.Namespace) -> int:
     docs = _load_docs(ALL_ENDPOINTS)
 
     if period == "daily":
+        _ensure_daily_context(anchor)
+        docs = _load_docs(ALL_ENDPOINTS)
         report = aggregate.build_daily(docs, anchor)
     else:
         prev_docs = None
@@ -460,6 +479,9 @@ def _cmd_report(args: argparse.Namespace) -> int:
     if _report_is_empty(report):
         _no_data_message(str(start) if start == end else "%s ~ %s" % (start, end))
         return EXIT_NO_DATA
+
+    # Printed in the header as 「更新时间」; the renderer only formats it.
+    report["generated_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
     out_dir = resolve_report_dir(args.out)
     paths = _write_report(report, out_dir, period, str(start))

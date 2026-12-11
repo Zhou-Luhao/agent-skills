@@ -16,6 +16,29 @@ IGNORED_SLEEP_TYPES = ("deleted", "rest")
 MAIN_SLEEP_TYPE = "long_sleep"
 NAP_SLEEP_TYPES = ("sleep", "late_nap")
 
+# The daily report carries a trailing window so it can draw sparklines and
+# compare today with its own recent average (the reference dashboard's
+# 「近 7 天趋势」block).
+TREND_DAYS = 7
+
+# trend table columns: key -> (label, unit, favourable direction, decimals).
+# ``None`` means neither direction is good or bad (temperature deviation).
+TREND_METRICS = (
+    ("readiness", "准备度", "", "up", 0),
+    ("sleep", "睡眠", "", "up", 0),
+    ("hrv", "心率变异性（HRV）", "ms", "up", 0),
+    ("lowest_hr", "最低心率", "bpm", "down", 0),
+    ("avg_hr", "平均夜间心率", "bpm", "down", 1),
+    ("temperature_deviation", "体温偏差", "℃", None, 2),
+    # SpO2 moves by tenths of a percent from night to night; that is noise, not
+    # a direction worth flagging (the reference dashboard shows it as 稳定 too).
+    ("spo2", "血氧饱和度", "%", None, 1),
+)
+
+# Oura flags a skin-temperature deviation from +/-0.5 °C upwards in the app;
+# the report uses the same line to separate 「正常范围」 from 「偏离基线」.
+TEMPERATURE_NORMAL_BAND = 0.5
+
 # domain key -> label used in Report["missing_domains"]
 DAILY_DOMAINS = {
     "daily_sleep": "sleep",
@@ -149,13 +172,165 @@ def _scores(docs: Dict[str, List[dict]], day: date) -> dict:
             "value": dr.get("score") if dr else None,
             "contributors": dict(dr.get("contributors") or {}) if dr else {},
             "temperature_deviation": dr.get("temperature_deviation") if dr else None,
+            "temperature_trend_deviation": dr.get("temperature_trend_deviation") if dr else None,
         },
         "activity": {
             "value": da.get("score") if da else None,
             "steps": da.get("steps") if da else None,
             "active_calories": da.get("active_calories") if da else None,
             "contributors": dict(da.get("contributors") or {}) if da else {},
+            # The dashboard shows the activity load in full: calories, the
+            # time bands and sedentary time all come straight from the same
+            # daily_activity document.
+            "total_calories": da.get("total_calories") if da else None,
+            "target_calories": da.get("target_calories") if da else None,
+            "target_meters": da.get("target_meters") if da else None,
+            "equivalent_walking_distance": da.get("equivalent_walking_distance") if da else None,
+            "high_activity_time": da.get("high_activity_time") if da else None,
+            "medium_activity_time": da.get("medium_activity_time") if da else None,
+            "low_activity_time": da.get("low_activity_time") if da else None,
+            "sedentary_time": da.get("sedentary_time") if da else None,
+            "inactivity_alerts": da.get("inactivity_alerts") if da else None,
+            "active_time": _active_time(da) if da else None,
         },
+    }
+
+
+# Seconds spent in the medium + high bands: the dashboard's 「中高强度活动」.
+ACTIVE_TIME_FIELDS = ("medium_activity_time", "high_activity_time")
+
+
+def _active_time(activity: Optional[dict]):
+    """Medium + high activity time in seconds, None when neither band exists."""
+    if not activity:
+        return None
+    bands = [activity.get(field) for field in ACTIVE_TIME_FIELDS]
+    if all(band is None for band in bands):
+        return None
+    return int(sum(band or 0 for band in bands))
+
+
+def _day_snapshot(docs: Dict[str, List[dict]], day: date) -> dict:
+    """One metric row for one day, read straight from the documents.
+
+    Shared by the daily report's trailing window and by the period report's
+    per-day table, so both draw from one definition of 「a day」.
+    """
+    scores = _scores(docs, day)
+    readiness = scores["readiness"]
+    activity = scores["activity"]
+    main, _naps = filter_sleep_docs(
+        [d for d in _docs(docs, "sleep") if d.get("day") == str(day)])
+    sleep = _sleep_main(main) if main else {}
+    _sp = _one(docs, "daily_spo2", day)
+    _st = _one(docs, "daily_stress", day)
+    _cv = _one(docs, "daily_cardiovascular_age", day)
+    return {
+        "day": str(day),
+        "bdi": _sp.get("breathing_disturbance_index") if _sp else None,
+        "sleep": scores["sleep"]["value"],
+        "readiness": readiness["value"],
+        "activity": activity["value"],
+        "sleep_duration": sleep.get("total_sleep_duration"),
+        "time_in_bed": sleep.get("time_in_bed"),
+        "deep": sleep.get("deep"),
+        "light": sleep.get("light"),
+        "rem": sleep.get("rem"),
+        "awake": sleep.get("awake"),
+        "efficiency": sleep.get("efficiency"),
+        "latency": sleep.get("latency"),
+        "steps": activity.get("steps"),
+        "active_calories": activity.get("active_calories"),
+        "total_calories": activity.get("total_calories"),
+        "sedentary_time": activity.get("sedentary_time"),
+        "active_time": _active_time(activity),
+        "lowest_hr": sleep.get("lowest_hr"),
+        "avg_hr": sleep.get("avg_hr"),
+        "hrv": sleep.get("hrv"),
+        "breath": sleep.get("breath"),
+        "spo2": (_sp.get("spo2_percentage") or {}).get("average") if _sp else None,
+        "temperature_deviation": readiness.get("temperature_deviation"),
+        "stress_high": _st.get("stress_high") if _st else None,
+        "recovery_high": _st.get("recovery_high") if _st else None,
+        "stress_summary": _st.get("day_summary") if _st else None,
+        "bedtime_start": sleep.get("bedtime_start"),
+        "bedtime_end": sleep.get("bedtime_end"),
+        "vascular_age": _cv.get("vascular_age") if _cv else None,
+        "pulse_wave_velocity": _cv.get("pulse_wave_velocity") if _cv else None,
+    }
+
+
+def _trend_metrics(rows: List[dict], require_latest: bool = False) -> List[dict]:
+    """Per-metric summary of a trailing window (oldest day first).
+
+    ``change`` is the latest value minus the most recent earlier value, so a
+    gap day never produces a fake jump against an empty cell. ``vs_avg_pct``
+    is the latest value against the window mean; temperature deviation has no
+    meaningful percentage (the mean sits around zero), so it gets a band
+    verdict instead.
+
+    ``require_latest`` (the daily report) refuses to speak for a day that has
+    no value: today's missing SpO2 must not be described by yesterday's.
+    Period reports allow the latest available day to stand in.
+    """
+    out = []
+    for key, label, unit, favourable, digits in TREND_METRICS:
+        values = [row.get(key) for row in rows]
+        present = [v for v in values if v is not None]
+        # The latest available value stands for the window's right edge: a
+        # period that ends on days without data still gets a verdict.
+        current = present[-1] if present else None
+        earlier = present[:-1]
+        previous = earlier[-1] if earlier else None
+        avg = statistics.fmean(present) if present else None
+        change = current - previous if (current is not None and previous is not None) else None
+        vs_avg = current - avg if (current is not None and avg is not None) else None
+        pct = None
+        band = None
+        if unit == "℃":
+            if current is not None:
+                band = "正常范围" if abs(current) < TEMPERATURE_NORMAL_BAND else "偏离基线"
+        elif vs_avg is not None and avg:
+            pct = round(vs_avg / avg * 100.0, 1)
+        if require_latest and (values and values[-1] is None):
+            current = change = vs_avg = pct = band = None
+        if change is None:
+            direction = None
+        else:
+            direction = "up" if change > 0 else ("down" if change < 0 else "flat")
+        if current is None:
+            status = "无数据"
+        elif direction is None or direction == "flat" or favourable is None:
+            status = "稳定"
+        else:
+            status = "向好" if direction == favourable else "需留意"
+        out.append({
+            "key": key, "label": label, "unit": unit, "digits": digits,
+            "values": values,
+            "current": current,
+            "avg": round(avg, 2) if avg is not None else None,
+            "change": round(change, digits) if change is not None else None,
+            "direction": direction,
+            "vs_avg_pct": pct,
+            "band": band,
+            "status": status,
+        })
+    return out
+
+
+def _previous_day(docs: Dict[str, List[dict]], day: date) -> dict:
+    """Yesterday's headline scores and physio metrics, for day-over-day deltas."""
+    previous_day = day - timedelta(days=1)
+    snapshot = _day_snapshot(docs, previous_day)
+    metrics = {key: snapshot.get(key) for key in (
+        "sleep_duration", "lowest_hr", "avg_hr", "hrv", "breath",
+        "temperature_deviation", "spo2", "steps", "sedentary_time", "bdi",
+        "vascular_age", "pulse_wave_velocity")}
+    return {
+        "date": str(previous_day),
+        "scores": {"sleep": snapshot["sleep"], "readiness": snapshot["readiness"],
+                   "activity": snapshot["activity"]},
+        "metrics": metrics,
     }
 
 
@@ -273,20 +448,6 @@ def _events_summary(daily_reports: List[dict]) -> dict:
     }
 
 
-def _previous_scores(docs: Dict[str, List[dict]], day: date) -> dict:
-    """Yesterday's headline scores, so a report can show a day-over-day delta."""
-    previous_day = day - timedelta(days=1)
-    scores = _scores(docs, previous_day)
-    return {
-        "date": str(previous_day),
-        "scores": {
-            "sleep": (scores.get("sleep") or {}).get("value"),
-            "readiness": (scores.get("readiness") or {}).get("value"),
-            "activity": (scores.get("activity") or {}).get("value"),
-        },
-    }
-
-
 def _context(docs: Dict[str, List[dict]]) -> Optional[dict]:
     """Report header context. email and biological_sex are excluded as PII."""
     info = _docs(docs, "personal_info")
@@ -309,8 +470,13 @@ def _device(docs: Dict[str, List[dict]]) -> Optional[dict]:
             if ring.get(k) is not None}
 
 
-def build_daily(docs: Dict[str, List[dict]], day: date) -> dict:
-    """Aggregate one calendar day into a Report."""
+def build_daily(docs: Dict[str, List[dict]], day: date, context: bool = True) -> dict:
+    """Aggregate one calendar day into a Report.
+
+    ``context`` adds the trailing ``TREND_DAYS`` window and yesterday's
+    snapshot. Period reports turn it off: they build one Report per day and
+    already carry the whole window themselves.
+    """
     day_docs = {k: [d for d in v if d.get("day") == str(day)]
                 for k, v in docs.items()}
     day_enhanced_tags = _enhanced_tags(docs, day)
@@ -338,10 +504,14 @@ def build_daily(docs: Dict[str, List[dict]], day: date) -> dict:
                        "enhanced_tag": day_enhanced_tags},
             "timeseries": {"heartrate": {"min": [], "avg": [], "max": [], "curve": []},
                            "battery": {"level": [], "lowest": None}},
-            "previous": _previous_scores(docs, day),
+            "previous": None, "trend": [], "trend_metrics": [],
             "missing_days": [str(day)], "missing_domains": [],
             "context": _context(docs), "device": _device(docs),
         }
+        if context:
+            _empty["previous"] = _previous_day(docs, day)
+            _empty["trend"] = _trend_window(docs, day)
+            _empty["trend_metrics"] = _trend_metrics(_empty["trend"], require_latest=True)
         return _empty
 
     _sp = _one(docs, "daily_spo2", day)
@@ -371,6 +541,8 @@ def build_daily(docs: Dict[str, List[dict]], day: date) -> dict:
                  "bdi": _sp.get("breathing_disturbance_index")} if _sp else None,
         "stress": {"stress_high": _st.get("stress_high"),
                    "recovery_high": _st.get("recovery_high"),
+                   "stress_avg": _st.get("stress_avg"),
+                   "recovery_avg": _st.get("recovery_avg"),
                    "day_summary": _st.get("day_summary")} if _st else None,
         "resilience": {"level": _rs.get("level"),
                        "contributors": _rs.get("contributors") or {}} if _rs else None,
@@ -378,7 +550,8 @@ def build_daily(docs: Dict[str, List[dict]], day: date) -> dict:
                        "pulse_wave_velocity": _cv.get("pulse_wave_velocity")} if _cv else None,
         "vo2max": {"vo2_max": _vo.get("vo2_max")} if _vo else None,
         "sleep_time": {"status": _slt.get("status"),
-                       "recommendation": _slt.get("recommendation")} if _slt else None,
+                       "recommendation": _slt.get("recommendation"),
+                       "optimal_bedtime": _slt.get("optimal_bedtime")} if _slt else None,
         "rest_mode": _rest_mode(docs, day),
         "events": {
             "workout": day_docs.get("workout") or [],
@@ -391,13 +564,23 @@ def build_daily(docs: Dict[str, List[dict]], day: date) -> dict:
             "battery": _battery_block(
                 _timeseries(docs, "ring_battery_level", day, "level")),
         },
-        "previous": _previous_scores(docs, day),
+        "previous": None, "trend": [], "trend_metrics": [],
         "missing_days": [],
         "missing_domains": missing_domains,
         "context": _context(docs),
         "device": _device(docs),
     }
+    if context:
+        report["previous"] = _previous_day(docs, day)
+        report["trend"] = _trend_window(docs, day)
+        report["trend_metrics"] = _trend_metrics(report["trend"], require_latest=True)
     return report
+
+
+def _trend_window(docs: Dict[str, List[dict]], day: date) -> List[dict]:
+    """The ``TREND_DAYS`` days ending on ``day`` (inclusive), oldest first."""
+    start = day - timedelta(days=TREND_DAYS - 1)
+    return [_day_snapshot(docs, start + timedelta(days=i)) for i in range(TREND_DAYS)]
 
 # ------------------------------------------------------------ period reports
 
@@ -410,10 +593,21 @@ SUMMARY_FIELDS = {
     "efficiency": ("sleep_main", "efficiency"),
     "hrv": ("sleep_main", "hrv"),
     "resting_hr": ("sleep_main", "lowest_hr"),
+    "avg_hr": ("sleep_main", "avg_hr"),
     "breath": ("sleep_main", "breath"),
+    "temperature_deviation": ("scores", "readiness", "temperature_deviation"),
+    "spo2_avg": ("spo2", "average"),
+    # The period report has no 扩展指标 card, so the three metrics that card
+    # shows for a single day are summarised here and printed in the period's
+    # key-metrics table.
+    "bdi": ("spo2", "bdi"),
+    "vascular_age": ("cardio_age", "vascular_age"),
+    "pulse_wave_velocity": ("cardio_age", "pulse_wave_velocity"),
     # Steps are a count, not a score: averaging them is the meaningful period view.
     "steps_avg": ("scores", "activity", "steps"),
     "sleep_duration_avg": ("sleep_main", "total_sleep_duration"),
+    "active_time_avg": ("scores", "activity", "active_time"),
+    "sedentary_avg": ("scores", "activity", "sedentary_time"),
 }
 
 # Chinese labels for the summary table: the report is Chinese, and the internal
@@ -425,9 +619,17 @@ SUMMARY_LABELS = {
     "efficiency": "睡眠效率",
     "hrv": "平均 HRV",
     "resting_hr": "最低心率",
+    "avg_hr": "平均夜间心率",
     "breath": "平均呼吸率",
+    "temperature_deviation": "体温偏差",
+    "spo2_avg": "血氧饱和度",
+    "bdi": "呼吸紊乱指数",
+    "vascular_age": "心血管年龄",
+    "pulse_wave_velocity": "脉搏波速度",
     "steps_avg": "日均步数",
     "sleep_duration_avg": "平均睡眠时长",
+    "active_time_avg": "中高强度活动（日均）",
+    "sedentary_avg": "久坐时间（日均）",
 }
 
 
@@ -471,34 +673,15 @@ def build_period(docs: Dict[str, List[dict]], start: date, end: date,
     """Aggregate a date range into a weekly/monthly Report."""
     today = today or date.today()
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
-    daily_reports = [build_daily(docs, d) for d in days]
+    daily_reports = [build_daily(docs, d, context=False) for d in days]
 
-    def _trend_row(r: dict) -> dict:
-        main = r.get("sleep_main") or {}
-        activity = r["scores"].get("activity") or {}
-        return {
-            "day": r["start"],
-            "sleep": r["scores"]["sleep"]["value"],
-            "readiness": r["scores"]["readiness"]["value"],
-            "activity": activity.get("value"),
-            "sleep_duration": main.get("total_sleep_duration"),
-            "deep": main.get("deep"),
-            "light": main.get("light"),
-            "rem": main.get("rem"),
-            "awake": main.get("awake"),
-            "efficiency": main.get("efficiency"),
-            "steps": activity.get("steps"),
-            "active_calories": activity.get("active_calories"),
-            "lowest_hr": main.get("lowest_hr"),
-            "hrv": main.get("hrv"),
-            "spo2": (r.get("spo2") or {}).get("average"),
-            "vascular_age": (r.get("cardio_age") or {}).get("vascular_age"),
-            "bedtime_start": main.get("bedtime_start"),
-            "bedtime_end": main.get("bedtime_end"),
-            "missing": bool(r.get("missing_days")),
-        }
-
-    trend = [_trend_row(r) for r in daily_reports]
+    # One definition of 「a day」 for the per-day table and the daily report's
+    # trailing window: the snapshot comes straight from the documents.
+    trend = []
+    for r in daily_reports:
+        row = _day_snapshot(docs, date.fromisoformat(r["start"]))
+        row["missing"] = bool(r.get("missing_days"))
+        trend.append(row)
     sleep_totals = [{"day": r["start"],
                      "total_sleep_duration": (r["sleep_main"] or {}).get("total_sleep_duration")}
                     for r in daily_reports]
@@ -507,6 +690,39 @@ def build_period(docs: Dict[str, List[dict]], start: date, end: date,
     for name, path in SUMMARY_FIELDS.items():
         values = [_metric_value(r, path) for r in daily_reports]
         summaries[name] = _summarize([v for v in values if v is not None])
+
+    # Stage totals feed the period donut; only days with a main sleep count.
+    stage_totals = {"deep": 0, "light": 0, "rem": 0, "awake": 0, "days": 0}
+    for r in daily_reports:
+        main = r.get("sleep_main") or {}
+        if not main:
+            continue
+        stage_totals["days"] += 1
+        for key in ("deep", "light", "rem", "awake"):
+            stage_totals[key] += int(main.get(key) or 0)
+
+    steps_values = [r["steps"] for r in trend if r.get("steps") is not None]
+    calorie_values = [r["active_calories"] for r in trend
+                      if r.get("active_calories") is not None]
+    period_totals = {
+        "steps": int(sum(steps_values)) if steps_values else None,
+        "active_calories": int(sum(calorie_values)) if calorie_values else None,
+        "step_days": len(steps_values),
+    }
+
+    stress_counts: Dict[str, int] = {}
+    for r in trend:
+        if r.get("stress_summary"):
+            key = str(r.get("stress_summary"))
+            stress_counts[key] = stress_counts.get(key, 0) + 1
+    stress_high = [r["stress_high"] for r in trend if r.get("stress_high") is not None]
+    recovery_high = [r["recovery_high"] for r in trend if r.get("recovery_high") is not None]
+    stress_summary = {
+        "days": sum(stress_counts.values()),
+        "summaries": stress_counts,
+        "stress_high_avg": round(statistics.fmean(stress_high)) if stress_high else None,
+        "recovery_high_avg": round(statistics.fmean(recovery_high)) if recovery_high else None,
+    }
 
     scored = [(r["start"], r["scores"]["sleep"]["value"]) for r in daily_reports
               if r["scores"]["sleep"]["value"] is not None]
@@ -564,6 +780,16 @@ def build_period(docs: Dict[str, List[dict]], start: date, end: date,
         block["value"] = summaries[field]["mean"]
         base_scores[key] = block
     augmented["scores"] = base_scores
+    # Everything below is a period aggregate. The day-0 fields that only make
+    # sense for a single day (sleep_main, spo2, stress, events, previous,
+    # trend_metrics, missing_domains) are cleared so no renderer can mistake
+    # Monday's night for the week's.
+    for key in ("sleep_main", "spo2", "stress", "resilience", "cardio_age", "vo2max",
+                "sleep_time", "previous"):
+        augmented[key] = None
+    augmented["naps"] = []
+    augmented["events"] = {"workout": [], "session": [], "tag": [], "enhanced_tag": []}
+    augmented["missing_domains"] = []
     augmented.update({
         "period": "weekly" if (end - start).days == 6 else "monthly",
         "start": str(start),
@@ -571,8 +797,13 @@ def build_period(docs: Dict[str, List[dict]], start: date, end: date,
         "is_partial": is_partial,
         "elapsed_days": elapsed,
         "trend": trend,
+        # Same metric summary as the daily report, over the period's own days.
+        "trend_metrics": _trend_metrics(trend),
         "sleep_totals": sleep_totals,
         "summaries": summaries,
+        "stage_totals": stage_totals,
+        "period_totals": period_totals,
+        "stress_summary": stress_summary,
         "events_summary": _events_summary(daily_reports),
         "best_worst": {
             "best": {"day": best[0], "value": best[1]} if best else None,

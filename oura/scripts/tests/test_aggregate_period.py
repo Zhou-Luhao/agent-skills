@@ -123,6 +123,78 @@ class PeriodScoreCardTest(unittest.TestCase):
         self.assertEqual(rep["start"], "2026-11-09")
 
 
+class PeriodExtrasTest(unittest.TestCase):
+    """周报新增的周期级数据：阶段总量、活动总量、压力分布、扩展汇总。"""
+
+    @staticmethod
+    def _previous_week():
+        """The fixture's day copied onto the previous week, so 环比 has data."""
+        previous = json.loads(json.dumps(FIX))
+        for docs in previous.values():
+            for doc in docs:
+                if doc.get("day") == "2026-11-10":
+                    doc["day"] = "2026-11-04"
+        return previous
+
+    def _rep(self):
+        return aggregate.build_period(FIX, D(2026, 11, 9), D(2026, 11, 15),
+                                      prev_docs=self._previous_week(), today=D(2026, 11, 20))
+
+    def test_stage_totals_and_period_totals(self):
+        rep = self._rep()
+        self.assertEqual(rep["stage_totals"]["deep"], 5400)
+        self.assertEqual(rep["stage_totals"]["days"], 1)
+        self.assertEqual(rep["period_totals"]["steps"], 8432)
+        self.assertEqual(rep["period_totals"]["step_days"], 1)
+
+    def test_extended_metrics_are_summarised_for_the_period(self):
+        """周报没有「扩展指标」卡：紊乱指数 / 心血管年龄 / 脉搏波速度要有周期均值。"""
+        rep = self._rep()
+        self.assertEqual(rep["summaries"]["bdi"]["mean"], 2.1)
+        self.assertEqual(rep["summaries"]["vascular_age"]["mean"], 31)
+        self.assertEqual(rep["summaries"]["pulse_wave_velocity"]["mean"], 6.4)
+        for key in ("bdi", "vascular_age", "pulse_wave_velocity"):
+            self.assertIn(key, rep["comparison"]["deltas"])
+
+    def test_stress_summary(self):
+        rep = self._rep()
+        self.assertEqual(rep["stress_summary"]["days"], 1)
+        self.assertEqual(rep["stress_summary"]["summaries"], {"normal": 1})
+        self.assertEqual(rep["stress_summary"]["stress_high_avg"], 5400)
+
+    def test_summaries_include_physio_and_sitting(self):
+        rep = self._rep()
+        for key in ("avg_hr", "temperature_deviation", "spo2_avg", "sedentary_avg", "active_time_avg"):
+            self.assertIn(key, rep["summaries"])
+        self.assertEqual(rep["summaries"]["avg_hr"]["mean"], 54)
+        self.assertEqual(rep["summaries"]["sedentary_avg"]["mean"], 21600)
+        # 环比也覆盖这些指标（上期同口径，差值为 0 时仍保留键）
+        self.assertIn("avg_hr", rep["comparison"]["deltas"])
+        self.assertEqual(rep["comparison"]["deltas"]["avg_hr"], 0)
+
+    def test_single_day_fields_are_cleared(self):
+        """周期报告不得带着首日的单日字段，否则会被误当成整周数据。"""
+        rep = self._rep()
+        self.assertIsNone(rep["sleep_main"])
+        self.assertIsNone(rep["spo2"])
+        self.assertEqual(rep["events"]["workout"], [])
+        self.assertEqual(rep["missing_domains"], [])
+
+    def test_period_trend_metrics_use_latest_available_day(self):
+        """周期末尾几天没数据时，趋势仍以最近一个有值的日子为准。"""
+        rep = self._rep()
+        metrics = {m["key"]: m for m in rep["trend_metrics"]}
+        self.assertEqual(metrics["readiness"]["current"], 77)
+
+    def test_trend_rows_carry_activity_and_stress_detail(self):
+        rep = self._rep()
+        row = [r for r in rep["trend"] if r["day"] == "2026-11-10"][0]
+        for key in ("sedentary_time", "active_time", "avg_hr", "temperature_deviation",
+                    "stress_high", "stress_summary"):
+            self.assertIn(key, row)
+        self.assertEqual(row["active_time"], 3600)
+
+
 class EnhancedTagTest(unittest.TestCase):
     def test_enhanced_tag_uses_day_span(self):
         docs = json.loads(json.dumps(FIX))

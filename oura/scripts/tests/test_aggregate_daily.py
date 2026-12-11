@@ -28,6 +28,104 @@ class PreviousDayTest(unittest.TestCase):
         self.assertIsNone(rep["previous"]["scores"]["sleep"])
 
 
+class TrailingWindowTest(unittest.TestCase):
+    """日报自带「近 7 天趋势」与「与昨天变化」所需的上下文。"""
+
+    def test_trend_covers_seven_days_ending_on_the_report_day(self):
+        rep = aggregate.build_daily(FIX, D(2026, 11, 10))
+        self.assertEqual(len(rep["trend"]), aggregate.TREND_DAYS)
+        self.assertEqual(rep["trend"][-1]["day"], "2026-11-10")
+        self.assertEqual(rep["trend"][0]["day"], "2026-11-04")
+
+    def test_trend_metrics_summarise_each_metric(self):
+        rep = aggregate.build_daily(FIX, D(2026, 11, 10))
+        metrics = {m["key"]: m for m in rep["trend_metrics"]}
+        self.assertEqual(set(metrics), {m[0] for m in aggregate.TREND_METRICS})
+        self.assertEqual(metrics["readiness"]["current"], 77)
+        self.assertEqual(metrics["hrv"]["current"], 48)
+        # 只有当天有数据：没有可比较的前值，变化为 None
+        self.assertIsNone(metrics["readiness"]["change"])
+        # 当天值即 7 日均值：与均值对比为 0
+        self.assertEqual(metrics["readiness"]["vs_avg_pct"], 0)
+
+    def test_blood_oxygen_has_no_good_or_bad_direction(self):
+        """血氧日与日之间只差零点几，属于噪声：趋势表记为稳定而不是需留意。"""
+        docs = json.loads(json.dumps(FIX))
+        docs["daily_spo2"].append({"id": "sp-09", "day": "2026-11-09",
+                                   "spo2_percentage": {"average": 96.6}})
+        rep = aggregate.build_daily(docs, D(2026, 11, 10))
+        spo2 = {m["key"]: m for m in rep["trend_metrics"]}["spo2"]
+        self.assertEqual(spo2["change"], -0.2)
+        self.assertEqual(spo2["status"], "稳定")
+
+    def test_change_uses_most_recent_earlier_value(self):
+        docs = json.loads(json.dumps(FIX))
+        docs["daily_readiness"].append({"id": "dr-08", "day": "2026-11-08", "score": 70})
+        docs["daily_readiness"].append({"id": "dr-09", "day": "2026-11-09", "score": 74})
+        docs["sleep"].append({"id": "sl-09", "day": "2026-11-09", "type": "long_sleep",
+                              "total_sleep_duration": 25000, "lowest_heart_rate": 50,
+                              "average_hrv": 40, "average_heart_rate": 56})
+        rep = aggregate.build_daily(docs, D(2026, 11, 10))
+        metrics = {m["key"]: m for m in rep["trend_metrics"]}
+        self.assertEqual(metrics["readiness"]["change"], 3)          # 77 - 74
+        self.assertEqual(metrics["readiness"]["status"], "向好")
+        self.assertEqual(metrics["lowest_hr"]["change"], -3)         # 47 - 50，下降为好
+        self.assertEqual(metrics["lowest_hr"]["status"], "向好")
+        self.assertEqual(metrics["temperature_deviation"]["band"], "正常范围")
+        self.assertEqual(metrics["temperature_deviation"]["status"], "稳定")
+
+    def test_daily_trend_does_not_borrow_an_earlier_value(self):
+        """当天缺某个指标时，趋势表不能拿前一天的值冒充「今天」。"""
+        docs = {k: v for k, v in FIX.items() if k != "daily_spo2"}
+        docs["daily_spo2"] = [{"id": "sp-09", "day": "2026-11-09",
+                               "spo2_percentage": {"average": 95.0}}]
+        rep = aggregate.build_daily(docs, D(2026, 11, 10))
+        spo2 = {m["key"]: m for m in rep["trend_metrics"]}["spo2"]
+        self.assertIsNone(spo2["current"])
+        self.assertEqual(spo2["status"], "无数据")
+        # 周期报告则允许最近一个有值的日子代表期末
+        period = aggregate.build_period(docs, D(2026, 11, 9), D(2026, 11, 15),
+                                        prev_docs=None, today=D(2026, 11, 20))
+        self.assertEqual({m["key"]: m for m in period["trend_metrics"]}["spo2"]["current"], 95.0)
+
+    def test_previous_day_snapshot(self):
+        docs = json.loads(json.dumps(FIX))
+        docs["sleep"].append({"id": "sl-09", "day": "2026-11-09", "type": "long_sleep",
+                              "total_sleep_duration": 25000, "lowest_heart_rate": 50,
+                              "average_hrv": 40, "average_heart_rate": 56, "average_breath": 15.0})
+        docs["daily_spo2"].append({"id": "sp-09", "day": "2026-11-09",
+                                   "spo2_percentage": {"average": 95.0}})
+        rep = aggregate.build_daily(docs, D(2026, 11, 10))
+        self.assertEqual(rep["previous"]["date"], "2026-11-09")
+        self.assertEqual(rep["previous"]["metrics"]["lowest_hr"], 50)
+        self.assertEqual(rep["previous"]["metrics"]["hrv"], 40)
+        self.assertEqual(rep["previous"]["metrics"]["spo2"], 95.0)
+
+    def test_context_can_be_switched_off(self):
+        rep = aggregate.build_daily(FIX, D(2026, 11, 10), context=False)
+        self.assertEqual(rep["trend"], [])
+        self.assertIsNone(rep["previous"])
+
+
+class ActivityDetailTest(unittest.TestCase):
+    """活动卡的久坐 / 中高强度 / 目标来自同一份 daily_activity 文档。"""
+
+    def test_activity_fields_copied(self):
+        activity = aggregate.build_daily(FIX, D(2026, 11, 10))["scores"]["activity"]
+        self.assertEqual(activity["sedentary_time"], 21600)
+        self.assertEqual(activity["total_calories"], 2210)
+        self.assertEqual(activity["active_time"], 1200 + 2400)
+
+    def test_active_time_none_without_bands(self):
+        docs = {"daily_activity": [{"id": "a", "day": "2026-11-10", "score": 80}]}
+        activity = aggregate.build_daily(docs, D(2026, 11, 10))["scores"]["activity"]
+        self.assertIsNone(activity["active_time"])
+
+    def test_temperature_deviation_exposed_on_readiness(self):
+        readiness = aggregate.build_daily(FIX, D(2026, 11, 10))["scores"]["readiness"]
+        self.assertEqual(readiness["temperature_deviation"], 0.12)
+
+
 class SleepFilterTest(unittest.TestCase):
     def test_excludes_deleted_and_rest(self):
         docs = [{"id": "1", "type": "long_sleep"}, {"id": "2", "type": "deleted"},
