@@ -143,7 +143,7 @@ HTML 页脚与 Markdown 顶部标注技能版本（与 `SKILL.md` 的 `metadata.
 python3 -m unittest discover -s scripts/tests -v
 ```
 
-214 个测试。**不访问网络**：HTTP 层用 `unittest.mock` 替换，数据用 `scripts/fixtures/` 下的固定样例（生产路径不读取该目录）。
+217 个测试。**不访问网络**：HTTP 层用 `unittest.mock` 替换，数据用 `scripts/fixtures/` 下的固定样例（生产路径不读取该目录）。
 
 ## 已知限制
 

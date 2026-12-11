@@ -142,6 +142,31 @@ class SleepFilterTest(unittest.TestCase):
         self.assertEqual(main["total_sleep_duration"], 25000)
         self.assertEqual([n["id"] for n in naps], ["2", "3"])
 
+    def test_naps_shorter_than_five_minutes_are_hidden(self):
+        """Oura 会把几十秒的静止记成一段「sleep」，这不是小睡，不该出现在报告里。"""
+        docs = [{"id": "main", "type": "long_sleep", "total_sleep_duration": 25000},
+                {"id": "blink", "type": "sleep", "total_sleep_duration": 60},
+                {"id": "late-blink", "type": "late_nap", "total_sleep_duration": 120},
+                {"id": "five", "type": "sleep", "total_sleep_duration": 300}]
+        main, naps = aggregate.filter_sleep_docs(docs)
+        self.assertEqual(main["id"], "main")
+        self.assertEqual([n["id"] for n in naps], ["five"])     # 5 分钟整的保留
+
+    def test_short_segment_is_not_a_fallback_main_sleep(self):
+        """某天只有一段 1 分钟的「sleep」时，这天没有主睡眠，而不是把它当成主睡眠。"""
+        docs = [{"id": "blink", "type": "sleep", "total_sleep_duration": 60}]
+        main, naps = aggregate.filter_sleep_docs(docs)
+        self.assertIsNone(main)
+        self.assertEqual(naps, [])
+
+    def test_daily_report_hides_short_naps(self):
+        docs = json.loads(json.dumps(FIX))
+        docs["sleep"].append({"id": "blink", "day": "2026-11-10", "type": "sleep",
+                              "total_sleep_duration": 60})
+        rep = aggregate.build_daily(docs, D(2026, 11, 10))
+        self.assertEqual(len(rep["naps"]), 1)                    # 只剩 fixture 里 15 分钟的那次
+        self.assertEqual(rep["naps"][0]["duration"], 900)
+
     def test_main_prefers_long_sleep_even_if_not_first(self):
         docs = [{"id": "nap", "type": "sleep"}, {"id": "main", "type": "long_sleep"}]
         main, _ = aggregate.filter_sleep_docs(docs)

@@ -15,6 +15,10 @@ from typing import Dict, List, Optional, Tuple
 IGNORED_SLEEP_TYPES = ("deleted", "rest")
 MAIN_SLEEP_TYPE = "long_sleep"
 NAP_SLEEP_TYPES = ("sleep", "late_nap")
+# Oura sometimes labels a few seconds of stillness as a 「sleep」 segment (a
+# 60-second document is not a nap). Anything shorter than this is neither
+# listed nor used as the fallback main sleep of a day without a long sleep.
+MIN_NAP_SECONDS = 5 * 60
 
 # The daily report carries a trailing window so it can draw sparklines and
 # compare today with its own recent average (the reference dashboard's
@@ -105,30 +109,31 @@ def local_day_of(timestamp: str) -> Optional[date]:
     return moment.astimezone(_local_tz()).date()
 
 
+def _is_real_nap(doc: dict) -> bool:
+    return (doc.get("type") in NAP_SLEEP_TYPES
+            and (doc.get("total_sleep_duration") or 0) >= MIN_NAP_SECONDS)
+
+
 def filter_sleep_docs(docs: List[dict]) -> Tuple[Optional[dict], List[dict]]:
     """Split sleep documents into (main sleep, naps).
 
     ``deleted`` and ``rest`` never enter either bucket. Naps are shown for
     information only: Oura already counts them in the daily score, so merging
-    them into the main duration would double-count.
+    them into the main duration would double-count. A nap shorter than
+    ``MIN_NAP_SECONDS`` is dropped on both counts: it is not listed, and a day
+    whose only 「sleep」 was a few seconds of stillness has no main sleep.
     """
     usable = [d for d in docs if d.get("type") not in IGNORED_SLEEP_TYPES]
-    main = None
-    naps: List[dict] = []
-    for doc in usable:
-        if doc.get("type") == MAIN_SLEEP_TYPE and main is None:
-            main = doc
-        elif doc.get("type") in NAP_SLEEP_TYPES:
-            naps.append(doc)
-    if main is None:
-        # No long_sleep today: fall back to the longest usable document so a
-        # day whose only sleep was a confirmed nap still shows something.
-        candidates = [d for d in usable if d.get("type") in NAP_SLEEP_TYPES]
-        if candidates:
-            candidates.sort(key=lambda d: d.get("total_sleep_duration") or 0,
-                            reverse=True)
-            main = candidates[0]
-            naps = [d for d in candidates[1:]]
+    main = next((d for d in usable if d.get("type") == MAIN_SLEEP_TYPE), None)
+    naps = [d for d in usable if _is_real_nap(d)]
+    if main is None and naps:
+        # No long_sleep today: fall back to the longest real nap so a day
+        # whose only sleep was a confirmed nap still shows something.
+        naps = sorted(naps, key=lambda d: d.get("total_sleep_duration") or 0,
+                      reverse=True)
+        main, naps = naps[0], naps[1:]
+    else:
+        naps = [d for d in naps if d is not main]
     return main, naps
 
 
