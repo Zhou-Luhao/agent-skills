@@ -180,6 +180,14 @@ class PeriodExtrasTest(unittest.TestCase):
         self.assertEqual(rep["events"]["workout"], [])
         self.assertEqual(rep["missing_domains"], [])
 
+    def test_comparison_carries_the_previous_period_means(self):
+        """环比要能打印「上期」绝对值，而不只是差值。"""
+        rep = aggregate.build_period(FIX, D(2026, 11, 16), D(2026, 11, 22),
+                                     prev_docs=FIX, today=D(2026, 11, 20))
+        comparison = rep["comparison"]
+        self.assertIn("prevs", comparison)
+        self.assertEqual(comparison["prevs"]["avg_hr"], 54)
+
     def test_period_trend_metrics_use_latest_available_day(self):
         """周期末尾几天没数据时，趋势仍以最近一个有值的日子为准。"""
         rep = self._rep()

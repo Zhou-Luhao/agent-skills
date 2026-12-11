@@ -24,6 +24,19 @@ def _weekly():
                                   prev_docs=FIX, today=D(2026, 11, 20))
 
 
+def _weekly_with_previous():
+    """The fixture's day copied onto last week, so 环比 has rows to print."""
+    previous = json.loads(json.dumps(FIX))
+    for docs in previous.values():
+        for doc in docs:
+            if doc.get("day") == "2026-11-10":
+                doc["day"] = "2026-11-04"
+            if str(doc.get("timestamp", "")).startswith("2026-11-10"):
+                doc["timestamp"] = doc["timestamp"].replace("2026-11-10", "2026-11-04")
+    return aggregate.build_period(FIX, D(2026, 11, 9), D(2026, 11, 15),
+                                  prev_docs=previous, today=D(2026, 11, 20))
+
+
 class NoExternalRefParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -245,6 +258,64 @@ class HtmlTest(unittest.TestCase):
         self.assertIn("无数据", html)
         self.assertIn("2026-11-09", html)
 
+    def test_weekly_lays_out_summary_and_comparison_side_by_side(self):
+        """周期汇总 / 周期环比并排，本期总结占整行三栏。"""
+        html = render.render_html(_weekly())
+        for title in ("周期汇总", "周期环比", "本期总结"):
+            self.assertIn(title, html)
+        self.assertNotIn("周期汇总与环比", html)      # 拆卡后不再有合并标题
+        self.assertIn('class="g-summary3"', html)
+        for column in ("本期状态", "较上期的显著变化", "下期建议"):
+            self.assertIn(column, html)
+
+    def test_comparison_table_carries_previous_and_current(self):
+        html = render.render_html(_weekly_with_previous())
+        self.assertIn("上期", html)
+        self.assertIn("本期", html)
+        self.assertIn("较上期", html)
+
+    def test_period_summary_says_the_same_direction_as_the_table(self):
+        """回归：两处对同一指标的结论必须同向。"""
+        report = _weekly_with_previous()
+        report["comparison"]["deltas"] = {"avg_hr": -5.5}
+        report["summaries"]["avg_hr"]["std"] = 1.33
+        html = render.render_html(report)
+        self.assertIn("改善", html)
+        self.assertIn("平均夜间心率", html)
+        self.assertNotIn("平均夜间心率上升", html)
+        self.assertNotIn("平均夜间心率回落", html)
+
+
+class PartialDayTest(unittest.TestCase):
+    """报告覆盖的当天还没过完时，「截至几点」必须写在受影响的数字旁边。"""
+
+    def _in_progress(self):
+        report = _weekly_with_previous()
+        report["generated_at"] = "2026-11-12 10:43"
+        return report
+
+    def test_partial_day_detected_inside_the_period(self):
+        self.assertEqual(render._partial_day(self._in_progress()), ("2026-11-12", "10:43"))
+
+    def test_no_partial_day_when_every_day_is_over(self):
+        report = _weekly_with_previous()
+        report["generated_at"] = "2026-11-20 09:00"
+        self.assertIsNone(render._partial_day(report))
+
+    def test_html_annotates_the_running_day_wherever_it_counts(self):
+        html = render.render_html(self._in_progress())
+        self.assertIn("数据仅到 10:43", html)                        # 每日报表脚注
+        self.assertIn("进行中：2026-11-12 数据截至 10:43", html)      # 数据覆盖
+        self.assertIn("2026-11-12 数据截至 10:43，久坐与日均步数会偏低", html)
+
+    def test_daily_report_carries_a_cutoff_chip(self):
+        report = _daily()
+        report["generated_at"] = "2026-11-10 09:15"
+        self.assertIn("数据截至 <b>09:15</b>", render.render_html(report))
+
+    def test_markdown_states_the_cutoff(self):
+        self.assertIn("2026-11-12 数据截至 10:43", render.render_markdown(self._in_progress()))
+
 
 class MarkdownTest(unittest.TestCase):
     def test_markdown_has_table_and_interpretation_slot(self):
@@ -262,6 +333,11 @@ class MarkdownTest(unittest.TestCase):
     def test_markdown_has_agent_append_marker(self):
         md = render.render_markdown(_daily())
         self.assertIn("<!-- AGENT-APPEND-BELOW -->", md)
+
+    def test_markdown_comparison_carries_the_previous_value(self):
+        """光有 -4.8 看不出是从 67 掉的还是从 95 掉的。"""
+        md = render.render_markdown(_weekly_with_previous())
+        self.assertIn("（上期 ", md)
 
 
 if __name__ == "__main__":

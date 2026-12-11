@@ -112,7 +112,6 @@ class NarrativeTest(unittest.TestCase):
         self.assertIn("准备度回落", text)
         self.assertNotIn("最低心率上升", text)
         self.assertNotIn("血氧饱和度", text)        # 稳定的指标不进总结
-        self.assertIn("最低心率回落", insights.period_summary(report))
 
         docs = copy.deepcopy(FIX)
         docs["daily_readiness"][0]["temperature_deviation"] = 0.6
@@ -163,10 +162,85 @@ class TrendCellTest(unittest.TestCase):
 
 
 class PeriodNarrativeTest(unittest.TestCase):
-    def test_period_summary_mentions_best_day_and_comparison(self):
-        text = insights.period_summary(_weekly())
-        self.assertIn("11-10", text)
-        self.assertIn("较上期", text)
+    """本期总结 reads the comparison table, never the trailing-window trend."""
+
+    def _report(self, summaries, deltas, prevs=None):
+        return {"summaries": summaries,
+                "comparison": {"deltas": deltas, "prevs": prevs or {}}}
+
+    def test_summary_ignores_trend_metrics(self):
+        """回归：旧实现读 trend_metrics（周期内最后两天之差），于是同一页出现
+        「最低心率上升」和「最低心率 -5.2」两个相反结论。"""
+        report = {
+            "trend_metrics": [{"key": "lowest_hr", "label": "最低心率", "current": 66,
+                               "change": 3, "direction": "up", "status": "需留意"}],
+            "summaries": {"resting_hr": {"mean": 62.6, "std": 1.85}},
+            "comparison": {"deltas": {"resting_hr": -5.2}, "prevs": {"resting_hr": 67.8}},
+        }
+        summary = insights.period_summary(report)
+        self.assertNotIn("上升", summary["lead"])
+        self.assertNotIn("回落", summary["lead"])
+        self.assertEqual([move["key"] for move in summary["moves"]], ["resting_hr"])
+        self.assertEqual(summary["moves"][0]["tone"], insights.GOOD)    # 心率下降是向好
+
+    def test_noise_deltas_are_stated_but_not_graded(self):
+        report = self._report(
+            {"readiness_score": {"mean": 71, "std": 8.02},
+             "activity_score": {"mean": 67.8, "std": 3.25}},
+            {"readiness_score": -0.4, "activity_score": 19.4})
+        summary = insights.period_summary(report)
+        self.assertEqual([move["key"] for move in summary["moves"]], ["activity_score"])
+        self.assertEqual(summary["hidden"], 1)
+        self.assertEqual(insights.delta_tone("readiness_score", -0.4, 8.02), insights.NONE)
+        self.assertEqual(insights.delta_tone("readiness_score", -20.4, 8.02), insights.WARN)
+
+    def test_ungraded_metrics_never_get_a_verdict(self):
+        """体温偏差、血氧、呼吸频率只给数值，不判好坏。"""
+        report = self._report({"temperature_deviation": {"mean": 0.04, "std": 0.24}},
+                              {"temperature_deviation": -0.6})
+        self.assertEqual(insights.period_summary(report)["moves"], [])
+        self.assertEqual(insights.delta_tone("temperature_deviation", -0.6, 0.24), insights.NONE)
+
+    def test_moves_are_capped_per_direction(self):
+        improving = ["sleep_score", "readiness_score", "activity_score", "efficiency"]
+        also_improving = ["resting_hr", "avg_hr", "bdi"]     # 这些是「降了才好」
+        summaries = {key: {"mean": 50, "std": 1} for key in improving + also_improving}
+        deltas = {key: 5 for key in improving}
+        deltas.update({key: -5 for key in also_improving})
+        moves, hidden = insights.period_moves(self._report(summaries, deltas))
+        self.assertEqual(len([m for m in moves if m["tone"] == insights.GOOD]), 2)
+        self.assertEqual(len([m for m in moves if m["tone"] == insights.WARN]), 0)
+        self.assertEqual(hidden, 5)                          # 5 项够显著但没位置
+
+    def test_lead_states_the_weak_spot(self):
+        lead = insights.period_lead({"summaries": {
+            "sleep_duration_avg": {"mean": 5 * 3600 + 23 * 60, "std": 600},
+            "sedentary_avg": {"mean": 9 * 3600 + 47 * 60, "std": 600},
+            "readiness_score": {"mean": 71, "std": 5}}})
+        self.assertIn("5 小时 23 分", lead)
+        self.assertIn("7 小时", lead)
+
+    def test_lead_when_everything_is_in_range(self):
+        lead = insights.period_lead({"summaries": {
+            "sleep_duration_avg": {"mean": 8 * 3600, "std": 600},
+            "sedentary_avg": {"mean": 5 * 3600, "std": 600},
+            "readiness_score": {"mean": 82, "std": 5}}})
+        self.assertIn("目标区间", lead)
+
+    def test_actions_no_longer_restate_the_table(self):
+        """表格里已有的均值，文字不再抄一遍。"""
+        texts = "".join(item["text"] for item in insights.period_actions(_weekly()))
+        self.assertNotIn("本期日均", texts)
+        self.assertNotIn("本期平均", texts)
+
+    def test_readiness_nudge_does_not_contradict_improving_activity(self):
+        report = {"summaries": {"readiness_score": {"mean": 71, "std": 5},
+                                "sleep_duration_avg": {"mean": 7 * 3600, "std": 600},
+                                "sedentary_avg": {"mean": 5 * 3600, "std": 600}},
+                  "events_summary": {"workout": {"count": 2}}}
+        texts = {item["title"]: item["text"] for item in insights.period_actions(report)}
+        self.assertIn("不要加大训练量", texts["优先恢复"])
+        self.assertNotIn("降低训练量", texts["优先恢复"])
 
     def test_period_actions_three_items(self):
         self.assertEqual(len(insights.period_actions(_weekly())), 3)

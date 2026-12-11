@@ -27,7 +27,7 @@ from fmt import fmt_duration, fmt_duration_short, fmt_number, fmt_percent, fmt_s
 # Skill version, kept in sync with SKILL.md `metadata.version` (a test enforces
 # the two never drift). Reports print it so a saved file can be traced back to
 # the code that produced it.
-SKILL_VERSION = "1.1.0"
+SKILL_VERSION = "1.2.0"
 
 # Dark dashboard palette.
 BG = "#04121d"
@@ -974,6 +974,12 @@ body{margin:0;background:var(--bg);color:var(--ink);
 .g-activity-pair{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
 .g-activity{grid-template-columns:minmax(0,3fr) minmax(0,3.6fr) minmax(0,2.2fr)}
 .g-two{grid-template-columns:repeat(2,minmax(0,1fr))}
+/* 本期总结 reads as three answers side by side: where it stands, what moved,
+   what to do. 1 : 1.4 : 1 keeps the middle column wide enough for a delta. */
+.g-summary3{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) minmax(0,1fr);
+  gap:26px}
+.moves{list-style:none;margin:6px 0 0;padding:0;font-size:13.5px;line-height:1.95}
+.moves li{margin:0 0 2px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:16px;
   padding:18px 20px;min-width:0}
 .card-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 14px;
@@ -1156,7 +1162,7 @@ footer{margin-top:22px;padding-top:14px;border-top:1px solid var(--border);
   .two-col.stack-md{grid-template-columns:1fr}
 }
 @media (max-width:860px){
-  .g-gauges,.g-pair,.g-activity-pair,.g-two,.sleep-grid,.two-col,.period-grid{
+  .g-gauges,.g-pair,.g-activity-pair,.g-two,.g-summary3,.sleep-grid,.two-col,.period-grid{
     grid-template-columns:1fr}
   .gauge{padding-bottom:10px}
 }
@@ -1297,11 +1303,33 @@ def _date_cn(text: object) -> str:
 
 
 
-def _generated_at(report: dict) -> str:
+def _generated_stamp(report: dict) -> str:
+    """The moment the report was made, ``YYYY-MM-DD HH:MM`` in local time."""
     stamp = report.get("generated_at")
     if stamp:
-        return esc(str(stamp)[:16].replace("T", " "))
-    return esc(datetime.now().strftime("%Y-%m-%d %H:%M"))
+        return str(stamp)[:16].replace("T", " ")
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _generated_at(report: dict) -> str:
+    return esc(_generated_stamp(report))
+
+
+def _partial_day(report: dict) -> Optional[Tuple[str, str]]:
+    """``(day, HH:MM)`` when the report was generated on a day it covers.
+
+    That day is still running: its steps, sitting time and activity are only as
+    long as the clock, so any mean built from it understates them. Returns None
+    when every day in the report is already over.
+    """
+    stamp = _generated_stamp(report)
+    day, _, clock = stamp.partition(" ")
+    start, end = report.get("start"), report.get("end")
+    if len(day) != 10 or len(clock) < 5 or not start or not end:
+        return None
+    if not (str(start) <= day <= str(end)):
+        return None
+    return day, clock[:5]
 
 
 def _trend_values(report: dict, key: str) -> List[Optional[float]]:
@@ -1689,16 +1717,36 @@ def _trend_card(report: dict) -> str:
 
 def _summary_card(report: dict, period: bool = False) -> str:
     if period:
-        title, english = "本期总结", ""
-        body = '<p style="margin:0 0 10px">%s</p>' % esc(insights.period_summary(report))
-        body += '<div class="sub-title">下期建议</div><ol class="points">%s</ol>' % "".join(
-            '<li>%s <span class="muted">%s</span></li>' % (esc(item["title"]), esc(item["text"]))
+        title = "本期总结"
+        summary = insights.period_summary(report)
+        moves = "".join(
+            '<li><span class="%s">%s</span> %s %s</li>'
+            % (_tone(move["tone"]), "改善" if move["tone"] == insights.GOOD else "需留意",
+               esc(render_label(move["key"])), esc(delta_value(move["key"], move["delta"])))
+            for move in summary["moves"]) \
+            or '<li class="muted">本期没有超出正常波动范围的变化。</li>'
+        hidden = summary["hidden"]
+        note = ('<p class="muted" style="margin:8px 0 0">其余 %d 项变化在正常波动范围内（小于 1 倍标准差）。</p>' % hidden) \
+            if hidden > 0 else ""
+        actions = "".join(
+            "<li>%s <span class=\"muted\">%s</span></li>" % (esc(item["title"]), esc(item["text"]))
             for item in insights.period_actions(report))
-    else:
-        title = "趋势总结"
-        body = '<p style="margin:0 0 10px">%s</p>' % esc(insights.trend_summary(report))
-        body += '<div class="sub-title">需要注意</div><ol class="points warn">%s</ol>' % "".join(
-            "<li>%s</li>" % esc(point) for point in insights.attention_points(report))
+        partial = _partial_day(report)
+        caveat = ('<p class="muted" style="margin:8px 0 0">%s 数据截至 %s，久坐与日均步数会偏低。</p>'
+                  % (esc(partial[0]), esc(partial[1]))) if partial else ""
+        body = ('<div class="g-summary3">'
+                '<div><div class="sub-title">本期状态</div><p class="lead-text">%s</p>%s</div>'
+                '<div><div class="sub-title">较上期的显著变化</div>'
+                '<ul class="moves">%s</ul>%s</div>'
+                '<div><div class="sub-title">下期建议</div><ol class="points">%s</ol></div>'
+                '</div>' % (esc(summary["lead"]), caveat, moves, note, actions))
+        aside = ("未完结 · 已过 %d 天" % (report.get("elapsed_days") or 0)) \
+            if report.get("is_partial") else ""
+        return _card(title, body, color=YELLOW, aside=aside)
+    title = "趋势总结"
+    body = '<p style="margin:0 0 10px">%s</p>' % esc(insights.trend_summary(report))
+    body += '<div class="sub-title">需要注意</div><ol class="points warn">%s</ol>' % "".join(
+        "<li>%s</li>" % esc(point) for point in insights.attention_points(report))
     return _card(title, body, color=YELLOW)
 
 
@@ -1893,6 +1941,10 @@ def _chips(report: dict) -> str:
                         esc(device.get("size") or "—")))
     if report.get("missing_days"):
         chips.append("缺失 <b>%d</b> 天" % len(report["missing_days"]))
+    if report.get("period", "daily") == "daily":
+        partial = _partial_day(report)
+        if partial:
+            chips.append("数据截至 <b>%s</b>" % esc(partial[1]))
     if not chips:
         return ""
     return '<div class="chips">%s</div>' % "".join('<span class="chip">%s</span>' % c for c in chips)
@@ -2039,8 +2091,12 @@ def _period_trend_card(report: dict) -> str:
         ])
     table = _table(["日期", "睡眠", "时长", "深睡", "REM", "效率", "准备度", "活动", "步数",
                     "久坐", "最低心率", "HRV", "体温偏差", "血氧"], rows, numeric_from=99)
+    partial = _partial_day(report)
+    caveat = ('<p class="na">%s 当天尚未结束，数据仅到 %s，步数与久坐只统计到此刻。</p>'
+              % (esc(partial[0]), esc(partial[1]))) if partial else ""
     return _card("每日评分趋势", chart + legend + caption
-                 + '<div class="sub-title">每日报表</div><div style="overflow-x:auto">%s</div>' % table,
+                 + '<div class="sub-title">每日报表</div><div style="overflow-x:auto">%s</div>%s'
+                 % (table, caveat),
                  color=GREEN)
 
 
@@ -2053,19 +2109,7 @@ def _period_summary_card(report: dict) -> str:
              esc(summary_value(name, summary.get("max"))),
              esc(summary_value(name, summary.get("std"))),
              esc(summary.get("n"))] for name, summary in summaries.items()]
-    table = _table(["指标", "均值", "最低", "最高", "标准差", "天数"], rows)
-    comparison = report.get("comparison")
-    body = '<div class="sub-title">周期汇总</div>%s' % table
-    if comparison:
-        body += '<div class="sub-title">环比</div><p class="note" style="margin-top:0">%s</p>' \
-            % esc(comparison.get("note", ""))
-        deltas = comparison.get("deltas") or {}
-        if deltas:
-            rows = [[esc(render_label(key)), esc(delta_value(key, value))]
-                    for key, value in deltas.items()]
-            body += '<div style="max-width:460px">%s</div>' % _table(["指标", "较上期"], rows)
-        else:
-            body += _na("上期无可比数据")
+    body = _table(["指标", "均值", "最低", "最高", "标准差", "天数"], rows)
     best_worst = report.get("best_worst") or {}
     items = []
     if best_worst.get("best"):
@@ -2078,14 +2122,48 @@ def _period_summary_card(report: dict) -> str:
         body += '<div class="sub-title">最佳与最差</div>%s' % _kv_list(items)
     missing = report.get("missing_days") or []
     pending = report.get("pending_days") or []
-    if missing or pending:
+    partial = _partial_day(report)
+    if missing or pending or partial:
         notes = []
+        if partial:
+            notes.append('<p class="na">进行中：%s 数据截至 %s（半天，已计入均值）</p>'
+                         % (esc(partial[0]), esc(partial[1])))
         if missing:
             notes.append('<p class="na">无数据日期：%s（未计入统计）</p>' % esc("、".join(missing)))
         if pending:
             notes.append('<p class="na">尚未到来：%s（不计入统计）</p>' % esc("、".join(pending)))
         body += '<div class="sub-title">数据覆盖</div>' + "".join(notes)
-    return _card("周期汇总与环比", body, color=YELLOW)
+    return _card("周期汇总", body, color=YELLOW)
+
+
+def _period_comparison_card(report: dict) -> str:
+    """Same-period comparison, with 上期 beside 本期 so a delta has a scale."""
+    comparison = report.get("comparison")
+    if not comparison:
+        return _card("周期环比", _na("上期无可比数据"), color=CYAN)
+    summaries = report.get("summaries") or {}
+    prevs = comparison.get("prevs") or {}
+    deltas = comparison.get("deltas") or {}
+    if not deltas:
+        return _card("周期环比", _na("上期无可比数据"), color=CYAN)
+    rows = []
+    for key, delta in deltas.items():
+        spread = (summaries.get(key) or {}).get("std")
+        rows.append([
+            esc(render_label(key)),
+            esc(summary_value(key, prevs.get(key))),
+            esc(summary_value(key, (summaries.get(key) or {}).get("mean"))),
+            '<span class="%s">%s</span>' % (
+                _tone(insights.delta_tone(key, delta, spread)), esc(delta_value(key, delta))),
+        ])
+    body = '<p class="note">%s</p>%s' % (
+        esc(comparison.get("note", "")),
+        _table(["指标", "上期", "本期", "较上期"], rows))
+    # Says why most deltas are plain text: only movements past the period's own
+    # noise band get a colour, so an uncoloured row is not a missing verdict.
+    body += ('<p class="muted" style="margin:10px 0 0">较上期在本期标准差 1 倍以内的变化'
+             '视为正常波动，不标色。</p>')
+    return _card("周期环比", body, color=CYAN)
 
 
 def _period_events_card(report: dict) -> str:
@@ -2158,7 +2236,8 @@ def render_html(report: dict) -> str:
                     % (_period_activity_card(report), _period_stress_card(report)))
         body.append('<div class="grid">%s</div>' % _period_trend_card(report))
         body.append('<div class="grid g-two">%s%s</div>'
-                    % (_period_summary_card(report), _summary_card(report, period=True)))
+                    % (_period_summary_card(report), _period_comparison_card(report)))
+        body.append('<div class="grid">%s</div>' % _summary_card(report, period=True))
         body.append('<div class="grid">%s</div>' % _period_events_card(report))
 
     body.append('<div class="grid g-two">%s</div>' % _footer_cards(report))
@@ -2208,6 +2287,11 @@ def render_markdown(report: dict) -> str:
 
     if report.get("is_partial"):
         lines.append("> 周期未结束，已过 %s 天。" % report.get("elapsed_days"))
+        lines.append("")
+
+    partial = _partial_day(report)
+    if partial:
+        lines.append("> %s 数据截至 %s（当天未结束，日均类指标偏低）。" % (partial[0], partial[1]))
         lines.append("")
 
     lines.append("## 核心指标")
@@ -2312,7 +2396,16 @@ def render_markdown(report: dict) -> str:
         lines.append("> %s" % _md_cell(comparison.get("note")))
         lines.append("")
         for key, value in (comparison.get("deltas") or {}).items():
-            lines.append("- %s：%s" % (_md_cell(render_label(key)), delta_value(key, value)))
+            previous = (comparison.get("prevs") or {}).get(key)
+            current = (summaries.get(key) or {}).get("mean")
+            if previous is None or current is None:
+                lines.append("- %s：%s" % (_md_cell(render_label(key)), delta_value(key, value)))
+            else:
+                # 上期 beside 本期: a bare -4.8 does not say whether it fell from
+                # 67 or from 95, and that is the difference between noise and news.
+                lines.append("- %s：%s（上期 %s）%s" % (
+                    _md_cell(render_label(key)), _md_cell(summary_value(key, current)),
+                    _md_cell(summary_value(key, previous)), delta_value(key, value)))
         lines.append("")
 
     missing = report.get("missing_days") or []
