@@ -246,6 +246,28 @@ class HtmlTest(unittest.TestCase):
         self.assertIn("本期活动", html)
         self.assertIn("较上期变化", html)
 
+    def test_score_delta_keeps_one_decimal(self):
+        """分数是均值，差值是小数：-0.4 不能印成「↓ 0」，-4.8 不能印成「↓ 5」。"""
+        self.assertIn("↓ 0.4", render._score_note(71, 71.4, "较上期"))
+        self.assertIn("↓ 4.8", render._score_note(62.6, 67.4, "较上期"))
+        self.assertIn("↑ 21", render._score_note(78, 57))       # 整数不补 .0
+        self.assertIn("→ 0", render._score_note(64, 64))
+
+    def test_gauge_card_centres_its_chart(self):
+        """环卡只有一张图：它要在卡片剩余高度里居中，而不是贴住标题。"""
+        for report in (_daily(), _weekly()):
+            self.assertIn('class="card card-center"', render.render_html(report))
+
+    def test_weekly_gauge_notes_show_the_fraction(self):
+        report = _weekly_with_previous()
+        report["comparison"]["deltas"] = {"readiness_score": -0.4,
+                                         "sleep_score": -4.8,
+                                         "activity_score": 19.4}
+        html = render.render_html(report)
+        self.assertIn("↓ 0.4", html)
+        self.assertIn("↓ 4.8", html)
+        self.assertIn("↑ 19.4", html)
+
     def test_kpi_delta_shown_when_previous_exists(self):
         docs = json.loads(json.dumps(FIX))
         docs["daily_sleep"].append({"id": "ds-prev", "day": "2026-11-09", "score": 70})
@@ -333,6 +355,15 @@ class MarkdownTest(unittest.TestCase):
     def test_markdown_has_agent_append_marker(self):
         md = render.render_markdown(_daily())
         self.assertIn("<!-- AGENT-APPEND-BELOW -->", md)
+
+    def test_markdown_score_delta_keeps_one_decimal(self):
+        report = _weekly_with_previous()
+        report["comparison"]["deltas"] = {"sleep_score": -4.8, "readiness_score": -0.4,
+                                         "activity_score": 19.4}
+        md = render.render_markdown(report)
+        self.assertIn("↓ 4.8", md)
+        self.assertIn("↓ 0.4", md)
+        self.assertIn("↑ 19.4", md)
 
     def test_markdown_comparison_carries_the_previous_value(self):
         """光有 -4.8 看不出是从 67 掉的还是从 95 掉的。"""

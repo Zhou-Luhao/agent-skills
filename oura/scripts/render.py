@@ -27,7 +27,7 @@ from fmt import fmt_duration, fmt_duration_short, fmt_number, fmt_percent, fmt_s
 # Skill version, kept in sync with SKILL.md `metadata.version` (a test enforces
 # the two never drift). Reports print it so a saved file can be traced back to
 # the code that produced it.
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.2.1"
 
 # Dark dashboard palette.
 BG = "#04121d"
@@ -969,7 +969,12 @@ body{margin:0;background:var(--bg);color:var(--ink);
   "Hiragino Sans GB","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
 .wrap{max-width:1280px;margin:0 auto;padding:28px 22px 40px}
 .grid{display:grid;gap:16px;margin-bottom:16px}
-.g-gauges{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}
+/* The gauges card holds three rings and nothing else, so this row is sized to
+   what the rings can fill: at 1.25fr : 1fr they stopped halfway down the card
+   (~130px of dead space) while the physio table spread three short columns
+   across its whole width (~300px of empty middle). Wider gauges + a narrower
+   table close both gaps at once. */
+.g-gauges{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
 .g-pair{grid-template-columns:minmax(0,1fr) minmax(0,1.5fr)}
 .g-activity-pair{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
 .g-activity{grid-template-columns:minmax(0,3fr) minmax(0,3.6fr) minmax(0,2.2fr)}
@@ -982,6 +987,11 @@ body{margin:0;background:var(--bg);color:var(--ink);
 .moves li{margin:0 0 2px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:16px;
   padding:18px 20px;min-width:0}
+/* A card whose body is a single chart fills the row height, so the chart
+   centres in the space the taller neighbour leaves instead of hugging the
+   title and leaving a gap at the bottom. */
+.card.card-center{display:flex;flex-direction:column}
+.card.card-center>.gauges{flex:1}
 .card-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 14px;
   font-size:18px;font-weight:700;color:var(--ink);line-height:1.3}
 .card-title .t{white-space:nowrap}
@@ -1015,13 +1025,14 @@ body{margin:0;background:var(--bg);color:var(--ink);
   letter-spacing:0}
 .hero-score .grade{margin-top:6px;font-size:15px;font-weight:700}
 /* gauges */
-.gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.gauge{text-align:center;padding:0 10px;border-right:1px solid var(--border)}
+.gauges{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.gauge{text-align:center;padding:0 10px;border-right:1px solid var(--border);
+  display:flex;flex-direction:column;justify-content:center}
 .gauge:last-child{border-right:0}
-.gauge .name{margin-top:6px;font-size:14px;font-weight:700;color:var(--ink)}
-.gauge .spark{margin:6px auto 0;max-width:180px}
-.gauge .grade{font-size:14px;font-weight:700;margin-top:4px}
-.gauge .gnote{font-size:12px;color:var(--muted)}
+.gauge .name{margin-top:10px;font-size:14px;font-weight:700;color:var(--ink)}
+.gauge .spark{margin:10px auto 0;max-width:180px}
+.gauge .grade{font-size:14px;font-weight:700;margin-top:8px}
+.gauge .gnote{font-size:12px;color:var(--muted);margin-top:2px}
 /* metric tables */
 table{border-collapse:collapse;width:100%;font-size:13.5px}
 th,td{text-align:left;padding:8px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
@@ -1032,7 +1043,7 @@ td.d,th.d{text-align:right;width:92px;font-variant-numeric:tabular-nums}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover{background:var(--panel2)}
 .metrics td{padding:7px 8px}
-.metrics.dense td{padding:5px 8px}
+.metrics.dense td{padding:4px 8px}
 .metrics tr.group td{color:var(--muted);font-size:12px;font-weight:600;
   padding-top:12px;border-bottom:0}
 .delta{display:inline-block;font-weight:700}
@@ -1115,7 +1126,7 @@ tbody tr:hover{background:var(--panel2)}
   align-items:start}
 .light{text-align:center}
 .light svg,.eff svg,.gauge svg{max-width:150px;margin-left:auto;margin-right:auto}
-.gauge svg{max-width:124px}
+.gauge svg{max-width:164px}
 .light .sub{font-size:13px;color:var(--muted);margin-top:4px}
 .exercises{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
 .exercise{background:var(--panel);border:1px solid var(--border);border-radius:12px;
@@ -1280,13 +1291,20 @@ def _delta_html(current: object, previous: object, digits: int, favourable: Opti
 
 
 def _score_note(current: object, previous: object, label: str = "较前一日") -> str:
+    """「较前一日 / 较上期」under a score ring.
+
+    Scores are averaged, so their deltas are fractions far more often than not:
+    at whole numbers a -0.4 prints as 「↓ 0」 and a -4.8 as 「↓ 5」, both of which
+    hide the very movement the arrow announces. One decimal, trailing zero
+    dropped (21 stays 21, 4.8 stays 4.8).
+    """
     try:
         delta = float(current) - float(previous)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return ""
     return '<span class="delta %s">%s %s</span> <span class="muted">%s</span>' % (
         "good" if delta > 0 else ("bad" if delta < 0 else "flat"),
-        "↑" if delta > 0 else ("↓" if delta < 0 else "→"), fmt_number(abs(delta)), esc(label))
+        "↑" if delta > 0 else ("↓" if delta < 0 else "→"), fmt_trim(abs(delta), 1), esc(label))
 
 
 def _clock(stamp: object) -> str:
@@ -1412,7 +1430,8 @@ def _gauges_card(report: dict) -> str:
                insights.grade(activity_v), notes[2]),
     ]
     return _card("今日总览" if is_daily else "本期总览",
-                 '<div class="gauges">%s</div>' % "".join(gauges), color=GREEN)
+                 '<div class="gauges">%s</div>' % "".join(gauges), color=GREEN,
+                 extra="card-center")
 
 
 
@@ -2270,7 +2289,9 @@ def _md_delta(current: object, previous: object, digits: int = 0) -> str:
     if abs(delta) < 0.5 / (10 ** digits):
         return "持平"
     arrow = "↑" if delta > 0 else "↓"
-    return "%s %s" % (arrow, fmt_number(abs(delta), digits))
+    # fmt_trim, not fmt_number: one decimal on a score must still read 「↓ 21」,
+    # not 「↓ 21.0」.
+    return "%s %s" % (arrow, fmt_trim(abs(delta), digits))
 
 
 def render_markdown(report: dict) -> str:
@@ -2304,10 +2325,11 @@ def render_markdown(report: dict) -> str:
                                   ("准备度", "readiness", "readiness_score"),
                                   ("活动分数", "activity", "activity_score")):
         value = (scores.get(key) or {}).get("value")
+        # 1 decimal: scores are means, so whole-number deltas hide the movement.
         if period == "daily":
-            delta = _md_delta(value, previous_scores.get(key))
+            delta = _md_delta(value, previous_scores.get(key), 1)
         else:
-            delta = _md_delta(value, float(value) - float(deltas[delta_key])) \
+            delta = _md_delta(value, float(value) - float(deltas[delta_key]), 1) \
                 if (delta_key in deltas and value is not None) else "—"
         lines.append("| %s | %s | %s |" % (label, _md_cell(fmt_number(value) if period == "daily" else fmt_trim(value)), delta))
 
