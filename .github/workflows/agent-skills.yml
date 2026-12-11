@@ -1,0 +1,88 @@
+name: Agent Skills 规范
+
+# 用官方参考实现 skills-ref 校验每个 <skill>/SKILL.md 是否符合
+# Agent Skills 规范（https://agentskills.io/specification）：
+#   name / description 必填，且满足长度与命名约束；name 与目录名一致；
+#   license / compatibility / metadata / allowed-tools 类型正确。
+#
+# 与 tests.yml 的 validate-skills job 互补，两边都保留：
+#   - 这里的官方校验是权威口径——本仓库自己的校验器只是照着规范写的；
+#   - 本仓库的校验器另有两条更严的规则（metadata 的值必须是字符串、
+#     frontmatter 之后必须有正文），官方工具目前不查这两条；
+#     它还交叉检查 compatibility 声明的 Python 下限与 CI 矩阵是否一致。
+
+on:
+  # 与 tests.yml 相同：push 只跑 main，分支推送交给 pull_request，
+  # 避免同一个 SHA 触发两轮。
+  push:
+    branches: [main]
+  pull_request:
+  # 允许在 Actions 页面手动重跑
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支的旧运行让位给新提交
+concurrency:
+  group: agent-skills-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spec:
+    name: Validate against the Agent Skills specification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # skills-ref 要求 Python 3.11 及以上
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # 规范页面推荐的命令是 `skills-ref validate ./my-skill`。
+      # PyPI 上 0.1.1 版的可执行文件名是 `agentskills`，与它是同一个参考实现、
+      # 同一套校验，行为已核对一致。固定版本号以保证可复现。
+      - name: Install the official reference validator
+        run: python -m pip install --disable-pip-version-check --quiet "skills-ref==0.1.1"
+
+      - name: Validate every skill
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          agentskills --version
+
+          # 发现式：根目录下每个含 SKILL.md 的目录都是一个技能，新增技能无需改本文件。
+          skills=(*/SKILL.md)
+          if [ ${#skills[@]} -eq 0 ]; then
+            echo "::error title=No skills found::仓库根目录下没有发现 <skill>/SKILL.md"
+            exit 1
+          fi
+
+          {
+            echo "### Agent Skills 规范校验"
+            echo
+            echo "| 技能 | 结果 |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 不在第一个失败处停下：一次运行列出全部不合规的技能。
+          failed=0
+          for skill_md in "${skills[@]}"; do
+            skill="${skill_md%/SKILL.md}"
+            if output=$(agentskills validate "./$skill" 2>&1); then
+              echo "OK    $skill"
+              echo "| \`$skill\` | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error file=$skill_md::[$skill] 不符合 Agent Skills 规范"
+              echo "$output"
+              echo "| \`$skill\` | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+
+          exit "$failed"
