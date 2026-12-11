@@ -1303,11 +1303,33 @@ def _date_cn(text: object) -> str:
 
 
 
-def _generated_at(report: dict) -> str:
+def _generated_stamp(report: dict) -> str:
+    """The moment the report was made, ``YYYY-MM-DD HH:MM`` in local time."""
     stamp = report.get("generated_at")
     if stamp:
-        return esc(str(stamp)[:16].replace("T", " "))
-    return esc(datetime.now().strftime("%Y-%m-%d %H:%M"))
+        return str(stamp)[:16].replace("T", " ")
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def _generated_at(report: dict) -> str:
+    return esc(_generated_stamp(report))
+
+
+def _partial_day(report: dict) -> Optional[Tuple[str, str]]:
+    """``(day, HH:MM)`` when the report was generated on a day it covers.
+
+    That day is still running: its steps, sitting time and activity are only as
+    long as the clock, so any mean built from it understates them. Returns None
+    when every day in the report is already over.
+    """
+    stamp = _generated_stamp(report)
+    day, _, clock = stamp.partition(" ")
+    start, end = report.get("start"), report.get("end")
+    if len(day) != 10 or len(clock) < 5 or not start or not end:
+        return None
+    if not (str(start) <= day <= str(end)):
+        return None
+    return day, clock[:5]
 
 
 def _trend_values(report: dict, key: str) -> List[Optional[float]]:
@@ -1709,12 +1731,15 @@ def _summary_card(report: dict, period: bool = False) -> str:
         actions = "".join(
             "<li>%s <span class=\"muted\">%s</span></li>" % (esc(item["title"]), esc(item["text"]))
             for item in insights.period_actions(report))
+        partial = _partial_day(report)
+        caveat = ('<p class="muted" style="margin:8px 0 0">%s 数据截至 %s，久坐与日均步数会偏低。</p>'
+                  % (esc(partial[0]), esc(partial[1]))) if partial else ""
         body = ('<div class="g-summary3">'
-                '<div><div class="sub-title">本期状态</div><p class="lead-text">%s</p></div>'
+                '<div><div class="sub-title">本期状态</div><p class="lead-text">%s</p>%s</div>'
                 '<div><div class="sub-title">较上期的显著变化</div>'
                 '<ul class="moves">%s</ul>%s</div>'
                 '<div><div class="sub-title">下期建议</div><ol class="points">%s</ol></div>'
-                '</div>' % (esc(summary["lead"]), moves, note, actions))
+                '</div>' % (esc(summary["lead"]), caveat, moves, note, actions))
         aside = ("未完结 · 已过 %d 天" % (report.get("elapsed_days") or 0)) \
             if report.get("is_partial") else ""
         return _card(title, body, color=YELLOW, aside=aside)
@@ -1916,6 +1941,10 @@ def _chips(report: dict) -> str:
                         esc(device.get("size") or "—")))
     if report.get("missing_days"):
         chips.append("缺失 <b>%d</b> 天" % len(report["missing_days"]))
+    if report.get("period", "daily") == "daily":
+        partial = _partial_day(report)
+        if partial:
+            chips.append("数据截至 <b>%s</b>" % esc(partial[1]))
     if not chips:
         return ""
     return '<div class="chips">%s</div>' % "".join('<span class="chip">%s</span>' % c for c in chips)
@@ -2062,8 +2091,12 @@ def _period_trend_card(report: dict) -> str:
         ])
     table = _table(["日期", "睡眠", "时长", "深睡", "REM", "效率", "准备度", "活动", "步数",
                     "久坐", "最低心率", "HRV", "体温偏差", "血氧"], rows, numeric_from=99)
+    partial = _partial_day(report)
+    caveat = ('<p class="na">%s 当天尚未结束，数据仅到 %s，步数与久坐只统计到此刻。</p>'
+              % (esc(partial[0]), esc(partial[1]))) if partial else ""
     return _card("每日评分趋势", chart + legend + caption
-                 + '<div class="sub-title">每日报表</div><div style="overflow-x:auto">%s</div>' % table,
+                 + '<div class="sub-title">每日报表</div><div style="overflow-x:auto">%s</div>%s'
+                 % (table, caveat),
                  color=GREEN)
 
 
@@ -2089,8 +2122,12 @@ def _period_summary_card(report: dict) -> str:
         body += '<div class="sub-title">最佳与最差</div>%s' % _kv_list(items)
     missing = report.get("missing_days") or []
     pending = report.get("pending_days") or []
-    if missing or pending:
+    partial = _partial_day(report)
+    if missing or pending or partial:
         notes = []
+        if partial:
+            notes.append('<p class="na">进行中：%s 数据截至 %s（半天，已计入均值）</p>'
+                         % (esc(partial[0]), esc(partial[1])))
         if missing:
             notes.append('<p class="na">无数据日期：%s（未计入统计）</p>' % esc("、".join(missing)))
         if pending:
@@ -2122,6 +2159,10 @@ def _period_comparison_card(report: dict) -> str:
     body = '<p class="note">%s</p>%s' % (
         esc(comparison.get("note", "")),
         _table(["指标", "上期", "本期", "较上期"], rows))
+    # Says why most deltas are plain text: only movements past the period's own
+    # noise band get a colour, so an uncoloured row is not a missing verdict.
+    body += ('<p class="muted" style="margin:10px 0 0">较上期在本期标准差 1 倍以内的变化'
+             '视为正常波动，不标色。</p>')
     return _card("周期环比", body, color=CYAN)
 
 
@@ -2246,6 +2287,11 @@ def render_markdown(report: dict) -> str:
 
     if report.get("is_partial"):
         lines.append("> 周期未结束，已过 %s 天。" % report.get("elapsed_days"))
+        lines.append("")
+
+    partial = _partial_day(report)
+    if partial:
+        lines.append("> %s 数据截至 %s（当天未结束，日均类指标偏低）。" % (partial[0], partial[1]))
         lines.append("")
 
     lines.append("## 核心指标")

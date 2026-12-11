@@ -286,6 +286,37 @@ class HtmlTest(unittest.TestCase):
         self.assertNotIn("平均夜间心率回落", html)
 
 
+class PartialDayTest(unittest.TestCase):
+    """报告覆盖的当天还没过完时，「截至几点」必须写在受影响的数字旁边。"""
+
+    def _in_progress(self):
+        report = _weekly_with_previous()
+        report["generated_at"] = "2026-11-12 10:43"
+        return report
+
+    def test_partial_day_detected_inside_the_period(self):
+        self.assertEqual(render._partial_day(self._in_progress()), ("2026-11-12", "10:43"))
+
+    def test_no_partial_day_when_every_day_is_over(self):
+        report = _weekly_with_previous()
+        report["generated_at"] = "2026-11-20 09:00"
+        self.assertIsNone(render._partial_day(report))
+
+    def test_html_annotates_the_running_day_wherever_it_counts(self):
+        html = render.render_html(self._in_progress())
+        self.assertIn("数据仅到 10:43", html)                        # 每日报表脚注
+        self.assertIn("进行中：2026-11-12 数据截至 10:43", html)      # 数据覆盖
+        self.assertIn("2026-11-12 数据截至 10:43，久坐与日均步数会偏低", html)
+
+    def test_daily_report_carries_a_cutoff_chip(self):
+        report = _daily()
+        report["generated_at"] = "2026-11-10 09:15"
+        self.assertIn("数据截至 <b>09:15</b>", render.render_html(report))
+
+    def test_markdown_states_the_cutoff(self):
+        self.assertIn("2026-11-12 数据截至 10:43", render.render_markdown(self._in_progress()))
+
+
 class MarkdownTest(unittest.TestCase):
     def test_markdown_has_table_and_interpretation_slot(self):
         md = render.render_markdown(_daily())
