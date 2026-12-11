@@ -27,7 +27,7 @@ from fmt import fmt_duration, fmt_duration_short, fmt_number, fmt_percent, fmt_s
 # Skill version, kept in sync with SKILL.md `metadata.version` (a test enforces
 # the two never drift). Reports print it so a saved file can be traced back to
 # the code that produced it.
-SKILL_VERSION = "1.2.0"
+SKILL_VERSION = "1.2.1"
 
 # Dark dashboard palette.
 BG = "#04121d"
@@ -1285,13 +1285,20 @@ def _delta_html(current: object, previous: object, digits: int, favourable: Opti
 
 
 def _score_note(current: object, previous: object, label: str = "较前一日") -> str:
+    """「较前一日 / 较上期」under a score ring.
+
+    Scores are averaged, so their deltas are fractions far more often than not:
+    at whole numbers a -0.4 prints as 「↓ 0」 and a -4.8 as 「↓ 5」, both of which
+    hide the very movement the arrow announces. One decimal, trailing zero
+    dropped (21 stays 21, 4.8 stays 4.8).
+    """
     try:
         delta = float(current) - float(previous)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return ""
     return '<span class="delta %s">%s %s</span> <span class="muted">%s</span>' % (
         "good" if delta > 0 else ("bad" if delta < 0 else "flat"),
-        "↑" if delta > 0 else ("↓" if delta < 0 else "→"), fmt_number(abs(delta)), esc(label))
+        "↑" if delta > 0 else ("↓" if delta < 0 else "→"), fmt_trim(abs(delta), 1), esc(label))
 
 
 def _clock(stamp: object) -> str:
@@ -2275,7 +2282,9 @@ def _md_delta(current: object, previous: object, digits: int = 0) -> str:
     if abs(delta) < 0.5 / (10 ** digits):
         return "持平"
     arrow = "↑" if delta > 0 else "↓"
-    return "%s %s" % (arrow, fmt_number(abs(delta), digits))
+    # fmt_trim, not fmt_number: one decimal on a score must still read 「↓ 21」,
+    # not 「↓ 21.0」.
+    return "%s %s" % (arrow, fmt_trim(abs(delta), digits))
 
 
 def render_markdown(report: dict) -> str:
@@ -2309,10 +2318,11 @@ def render_markdown(report: dict) -> str:
                                   ("准备度", "readiness", "readiness_score"),
                                   ("活动分数", "activity", "activity_score")):
         value = (scores.get(key) or {}).get("value")
+        # 1 decimal: scores are means, so whole-number deltas hide the movement.
         if period == "daily":
-            delta = _md_delta(value, previous_scores.get(key))
+            delta = _md_delta(value, previous_scores.get(key), 1)
         else:
-            delta = _md_delta(value, float(value) - float(deltas[delta_key])) \
+            delta = _md_delta(value, float(value) - float(deltas[delta_key]), 1) \
                 if (delta_key in deltas and value is not None) else "—"
         lines.append("| %s | %s | %s |" % (label, _md_cell(fmt_number(value) if period == "daily" else fmt_trim(value)), delta))
 
