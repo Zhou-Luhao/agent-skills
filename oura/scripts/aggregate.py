@@ -753,19 +753,28 @@ def build_period(docs: Dict[str, List[dict]], start: date, end: date,
                      for i in range(min(elapsed, prev_span))]
         prev_reports = [build_daily(prev_docs, d) for d in prev_days]
         deltas = {}
+        prevs = {}
         for name, path in SUMMARY_FIELDS.items():
             prev_values = [_metric_value(r, path) for r in prev_reports]
             prev_values = [v for v in prev_values if v is not None]
+            if not prev_values:
+                continue
+            previous_mean = statistics.fmean(prev_values)
+            # The comparison table prints 上期 next to 本期, so it has to print
+            # the very number the delta was computed from: re-deriving it from a
+            # rounded delta would drift by a cent in the last digit.
+            prevs[name] = round(previous_mean, 2)
             current = summaries[name]["mean"]
-            if prev_values and current is not None:
-                deltas[name] = round(current - statistics.fmean(prev_values), 2)
+            if current is not None:
+                deltas[name] = round(current - previous_mean, 2)
         if is_partial:
             note = ("本期截至 %s（%d 天），与上期同天数对比" % (min(today, end), elapsed))
         else:
             note = "完整周期，与上一周期同口径对比"
         compared_end = prev_days[-1] if prev_days else prev_start
         comparison = {"prev_start": str(prev_start), "prev_end": str(compared_end),
-                      "prev_days": len(prev_days), "deltas": deltas, "note": note}
+                      "prev_days": len(prev_days), "deltas": deltas, "prevs": prevs,
+                      "note": note}
 
     # Days that have not happened yet are not "missing": reporting tomorrow as
     # missing reads as data loss to anyone looking at a mid-week report.

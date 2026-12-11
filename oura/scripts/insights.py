@@ -476,35 +476,106 @@ def focus_next(report: dict) -> List[str]:
 # ------------------------------------------------------------ period reports
 
 
-def period_summary(report: dict) -> str:
-    """本期总结 for a weekly/monthly report."""
-    metrics = [m for m in (report.get("trend_metrics") or []) if m.get("current") is not None]
-    parts: List[str] = []
-    good, bad = _trend_groups(metrics)
-    if good and bad:
-        parts.append("本期 %s，均为向好；%s，建议留意。" % (good, bad))
-    elif good:
-        parts.append("本期 %s，整体状态在改善。" % good)
-    elif bad:
-        parts.append("本期 %s，建议优先保证睡眠与恢复。" % bad)
-    else:
-        parts.append("本期各项指标基本平稳。")
+# Direction that counts as an improvement, per summary key. ``None`` means the
+# report states the movement but does not grade it — the same restraint the
+# trend table applies to body temperature, SpO2 and breathing rate.
+PERIOD_DIRECTIONS = {
+    "sleep_score": "up", "readiness_score": "up", "activity_score": "up",
+    "efficiency": "up", "hrv": "up",
+    "resting_hr": "down", "avg_hr": "down",
+    "breath": None, "temperature_deviation": None, "spo2_avg": None,
+    "bdi": "down", "vascular_age": "down", "pulse_wave_velocity": "down",
+    "steps_avg": "up", "sleep_duration_avg": "up", "active_time_avg": "up",
+    "sedentary_avg": "down",
+}
 
+# A period mean that moved less than one standard deviation of that period's own
+# days cannot be told apart from the week-to-week noise those days carry. Every
+# period produces a handful of ±0.4σ wobbles; reporting them as 回落 is what
+# made the old summary contradict the comparison table.
+SIGNIFICANT_SIGMA = 1.0
+
+
+def period_lead(report: dict) -> str:
+    """Where the period stands, stated from absolute means (not from deltas)."""
+    summaries = report.get("summaries") or {}
+
+    def mean(key: str) -> Optional[float]:
+        return _number((summaries.get(key) or {}).get("mean"))
+
+    clauses: List[str] = []
+    duration = mean("sleep_duration_avg")
+    if duration is not None and duration < SLEEP_ENOUGH:
+        clauses.append("睡眠日均 %s，低于 7 小时目标" % fmt_duration(duration))
+    sedentary = mean("sedentary_avg")
+    if sedentary is not None and sedentary >= SEDENTARY_LONG:
+        clauses.append("久坐日均 %s，超过 8 小时" % fmt_duration(sedentary))
+    readiness = mean("readiness_score")
+    if readiness is not None and readiness < 75:
+        clauses.append("准备度均值 %s，低于 75" % fmt_number(readiness))
+    if not clauses:
+        return "本期睡眠、久坐与准备度都在目标区间内。"
+    return "%s。" % "；".join(clauses[:2])
+
+
+def _sigma(delta: object, spread: object) -> Optional[float]:
+    """How many of the period's own standard deviations a change is worth."""
+    value, scale = _number(delta), _number(spread)
+    if value is None or not scale:
+        return None
+    return abs(value) / scale
+
+
+def delta_tone(key: str, delta: object, spread: object = None) -> str:
+    """Grade one comparison delta.
+
+    Neutral when the metric carries no favourable direction, and also when the
+    movement sits inside the noise band — a -0.4 on a metric whose days swing by
+    8 points is stated in the table but not dressed up as 回落. This is the one
+    place the table and the paragraph both ask, so they cannot disagree.
+    """
+    direction = PERIOD_DIRECTIONS.get(key)
+    value = _number(delta)
+    if direction is None or value is None or not value:
+        return NONE
+    if spread is not None:
+        sigma = _sigma(delta, spread)
+        if sigma is not None and sigma < SIGNIFICANT_SIGMA:
+            return NONE
+    return GOOD if (value > 0) == (direction == "up") else WARN
+
+
+def period_moves(report: dict, limit: int = 2) -> Tuple[List[dict], int]:
+    """The comparison deltas worth a sentence, plus how many were left out.
+
+    Reads ``comparison.deltas`` — the same dict the 环比 table prints — so the
+    paragraph and the table can never state opposite directions again.
+    """
     comparison = report.get("comparison") or {}
     deltas = comparison.get("deltas") or {}
-    score_deltas = []
-    for key, label in (("readiness_score", "准备度"), ("sleep_score", "睡眠分数"),
-                       ("activity_score", "活动分数")):
-        if key in deltas:
-            score_deltas.append("%s %s" % (label, fmt_signed(deltas[key], 1)))
-    if score_deltas:
-        parts.append("较上期：%s。" % "、".join(score_deltas))
+    summaries = report.get("summaries") or {}
+    moves: List[dict] = []
+    for key, delta in deltas.items():
+        tone = delta_tone(key, delta, (summaries.get(key) or {}).get("std"))
+        if tone == NONE:
+            continue
+        moves.append({
+            "key": key,
+            "delta": delta,
+            "sigma": round(_sigma(delta, (summaries.get(key) or {}).get("std")) or 0.0, 1),
+            "tone": tone,
+        })
+    moves.sort(key=lambda move: (-move["sigma"], move["key"]))
+    best = [move for move in moves if move["tone"] == GOOD][:limit]
+    worst = [move for move in moves if move["tone"] == WARN][:limit]
+    shown = best + worst
+    return shown, len(deltas) - len(shown)
 
-    best = (report.get("best_worst") or {}).get("best")
-    if best:
-        parts.append("睡眠最佳的一天是 %s（%s 分）。"
-                     % (str(best.get("day"))[5:], fmt_number(best.get("value"))))
-    return "".join(parts)
+
+def period_summary(report: dict) -> dict:
+    """本期总结: where it stands, what really moved, and what did not."""
+    moves, hidden = period_moves(report)
+    return {"lead": period_lead(report), "moves": moves, "hidden": hidden}
 
 
 def period_actions(report: dict) -> List[dict]:
@@ -516,13 +587,11 @@ def period_actions(report: dict) -> List[dict]:
     sedentary = _number(mean("sedentary_avg"))
     if sedentary is not None and sedentary >= SEDENTARY_LONG:
         candidates.append((0, {"title": "减少久坐",
-                               "text": "本期日均久坐 %s，建议每小时起身活动。"
-                                       % fmt_duration_short(sedentary)}))
+                               "text": "每坐满 1 小时起身活动 3~5 分钟。"}))
     duration = _number(mean("sleep_duration_avg"))
     if duration is not None and duration < SLEEP_ENOUGH:
         candidates.append((1, {"title": "保证睡眠时长",
-                               "text": "本期平均睡眠 %s，建议提早入睡。"
-                                       % fmt_duration(duration)}))
+                               "text": "把就寝时间固定下来，优先补足时长。"}))
     workouts = ((report.get("events_summary") or {}).get("workout") or {}).get("count") or 0
     if workouts == 0:
         candidates.append((2, {"title": "安排规律运动",
@@ -535,8 +604,7 @@ def period_actions(report: dict) -> List[dict]:
     readiness = _number(mean("readiness_score"))
     if readiness is not None and readiness < 75:
         candidates.append((4, {"title": "优先恢复",
-                               "text": "本期平均准备度 %s，下期可适当降低训练量。"
-                                       % fmt_number(readiness)}))
+                               "text": "在准备度回到 75 以上之前，不要加大训练量。"}))
     chosen = [item for _priority, item in sorted(candidates, key=lambda pair: pair[0])][:3]
     fillers = [
         {"title": "保持规律作息", "text": "固定就寝与起床时间，有助于稳定昼夜节律。"},
