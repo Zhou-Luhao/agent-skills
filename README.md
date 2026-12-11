@@ -53,6 +53,8 @@ cp -R agent-skills/oura <你的项目>/.dsh/skills/oura
 
 在本仓库根目录建 `<skill-name>/`，写入 `SKILL.md`（frontmatter 需含 `name` 与 `description`，`name` 为小写字母数字连字符）与一份面向人类的 `README.md`，然后在本文件的「技能目录」表格里加一行。
 
+推送后 CI 会用 Agent Skills 的官方参考实现 `skills-ref` 校验每个 `SKILL.md` 是否符合规范（[.github/workflows/agent-skills.yml](.github/workflows/agent-skills.yml)），`name` 必须与目录名一致。提交前可先运行 `python .github/scripts/validate_skills.py` 自查。
+
 ## 许可
 
 [MIT](LICENSE) © 2026 ZhouLuhao

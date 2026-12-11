@@ -95,24 +95,150 @@ class HtmlTest(unittest.TestCase):
 
     def test_dark_dashboard_tokens(self):
         html = render.render_html(_daily())
-        # 深色看板：暗底 + 面板 + 三色分类 + 评分色带
-        self.assertIn("#0a0d14", html.lower())
-        self.assertIn("#11151f", html.lower())
-        for tone in ("#4d8df6", "#38d39f", "#a78bfa"):
-            self.assertIn(tone, html.lower())
-        self.assertIn("kpi", html)
+        # 深色看板（参照 Oura 日报截图）：深海军蓝底 + 卡片面板 + 指标族配色
+        self.assertIn("#04121d", html.lower())
+        self.assertIn("#0b2233", html.lower())
+        for tone in ("#4fd78b", "#b587ff", "#3d9be9"):
+            self.assertIn(tone.lower(), html.lower())
+        self.assertIn('class="card ', html)
 
     def test_daily_report_has_kpi_grid_and_sections(self):
         html = render.render_html(_daily())
-        for section in ("睡眠结构", "睡眠分期", "评分构成", "心率", "扩展指标", "数据说明"):
+        for section in ("今日总览", "关键生理指标", "睡眠分析", "睡眠分期", "睡眠评分细分",
+                        "准备度构成", "身体信号解读", "昨日活动", "活动评分构成",
+                        "近 7 天趋势", "今日建议与行动", "心率", "扩展指标", "数据说明"):
             self.assertIn(section, html)
+
+    def test_daily_has_ring_gauges_sparklines_and_physio_deltas(self):
+        html = render.render_html(_daily())
+        self.assertIn('aria-label="准备度"', html)
+        self.assertIn("近 7 天走势", html)
+        self.assertIn("与昨天变化", html)
+        for label in ("最低心率", "平均夜间心率", "心率变异性（HRV）", "体温偏差", "血氧饱和度", "呼吸频率"):
+            self.assertIn(label, html)
+        # fixture: readiness.temperature_deviation = 0.12
+        self.assertIn("+0.12", html)
+
+    def test_daily_physio_delta_uses_previous_day(self):
+        docs = json.loads(json.dumps(FIX))
+        docs["sleep"].append({"id": "sl-prev", "day": "2026-11-09", "type": "long_sleep",
+                              "total_sleep_duration": 25000, "lowest_heart_rate": 50,
+                              "average_hrv": 40})
+        html = render.render_html(aggregate.build_daily(docs, D(2026, 11, 10)))
+        # 最低心率 47 - 50 = -3（下降为好，绿色）；HRV 48 - 40 = +8
+        self.assertIn("↓ 3 bpm", html)
+        self.assertIn("↑ 8 ms", html)
+
+
+    def test_blood_oxygen_delta_is_not_graded(self):
+        """血氧的日间变化只标方向，不标好坏，与趋势表的「稳定」保持一致。"""
+        docs = json.loads(json.dumps(FIX))
+        docs["daily_spo2"].append({"id": "sp-09", "day": "2026-11-09",
+                                   "spo2_percentage": {"average": 96.6}})
+        html = render.render_html(aggregate.build_daily(docs, D(2026, 11, 10)))
+        cell = html[html.index("<td>血氧饱和度</td><td class=\"v\">"):]
+        self.assertIn('<span class="delta flat">↓ 0.2</span>', cell[:200])
+
+    def test_raw_floats_are_formatted(self):
+        """真实 API 会给出 6.7534980773 这类浮点数，不能原样打印。"""
+        kv = render._kv("脉搏波速度", 6.7534980773, "m/s")
+        self.assertIn("6.75<small>m/s</small>", kv)
+        self.assertNotIn("6.7534", kv)
+        self.assertIn(">51.3<", render.svg_hbars([("日间恢复", 51.3)]))
+
+    def test_partial_week_chart_plots_only_elapsed_days(self):
+        rep = aggregate.build_period(FIX, D(2026, 11, 9), D(2026, 11, 15),
+                                     prev_docs=None, today=D(2026, 11, 11))
+        html = render.render_html(rep)
+        start = html.index('aria-label="每日评分趋势"')
+        chart = html[start:html.index('class="legend"', start)]
+        self.assertIn(">11-10</span>", chart)      # 已过的最后一天在图上
+        self.assertNotIn(">11-15</span>", chart)   # 还没到来的日子不占图宽
+        self.assertNotIn(">11-12</span>", chart)
+        self.assertIn("<td>11-15</td>", html)      # 但报表里仍有位置
+        self.assertIn("久坐时间（日均）", html)
+        self.assertIn("8432", html[html.index("区间分布"):])   # 日均步数一行有值
+
+    def test_score_axis_drops_below_50_when_the_data_does(self):
+        """睡眠分数 49 不能落到纵轴下限之外。"""
+        docs = json.loads(json.dumps(FIX))
+        docs["daily_sleep"].append({"id": "ds-09", "day": "2026-11-09", "score": 49})
+        rep = aggregate.build_period(docs, D(2026, 11, 9), D(2026, 11, 15),
+                                     prev_docs=None, today=D(2026, 11, 20))
+        html = render.render_html(rep)
+        card = html[html.index('<span class="t">每日评分趋势</span>'):]
+        ticks = card[card.index('class="yticks"'):card.index("<svg")]
+        self.assertIn(">40</span>", ticks)      # 纵轴下限随数据下移到 40
+        self.assertIn(">100</span>", ticks)
+        self.assertIn('stroke-dasharray="5 5"', card[:card.index("</svg>")])  # 85 分线确实画了
+
+    def test_no_english_echoes_emoji_or_middle_dots(self):
+        """模板腔的痕迹：逐卡英文副标题、emoji 图标、中间点连接。"""
+        import re
+        html = render.render_html(_daily())
+        self.assertNotIn('class="en"', html)
+        self.assertNotIn("Readiness", html)
+        self.assertFalse(re.findall("[\U0001F300-\U0001FAFF]", html))
+        self.assertNotIn("·", html)
+
+    def test_progress_rail_is_visible(self):
+        """进度条底槽与卡片底的对比度至少 3:1，否则读不出填了多少。"""
+        def luminance(hex_color):
+            channels = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                      for c in channels]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        contrast = (luminance(render.TRACK) + 0.05) / (luminance(render.PANEL) + 0.05)
+        self.assertGreaterEqual(contrast, 3.0)
+
+    def test_good_is_not_coloured_and_attention_is_amber(self):
+        """颜色只表示指标归属：同一个 78 分在环里和表里不再一个绿一个蓝。"""
+        html = render.render_html(_weekly())
+        self.assertIn('<td><span class="pill">77</span></td>', html)       # ≥70：中性
+        self.assertIn(".tone-good{color:var(--ink)}", html)
+        self.assertIn('<ol class="points warn">', render.render_html(_daily()))
+
+    def test_small_delta_keeps_a_decimal(self):
+        """+0.5 的变化不能四舍五入成「↑ 0」。"""
+        self.assertIn("↑ 0.5", render._delta_html(48.5, 48.0, 0, "up"))
+        self.assertIn("→ 0", render._delta_html(48.0, 48.0, 0, "up"))
+
+    def test_training_light_and_three_actions(self):
+        html = render.render_html(_daily())   # readiness 77 → 黄灯
+        self.assertIn("黄灯", html)
+        self.assertIn("今天只做 3 件事", html)
+        self.assertIn("今日一句话", html)
+        self.assertIn("明日重点关注", html)
+
+    def test_weekly_keeps_the_extended_metrics(self):
+        """旧版周报顶部的三个指标不能因为改版而消失。"""
+        html = render.render_html(_weekly())
+        md = render.render_markdown(_weekly())
+        for label in ("呼吸紊乱指数", "心血管年龄", "脉搏波速度"):
+            self.assertIn(label, html)
+            self.assertIn(label, md)
+        self.assertIn("2.1", html)    # 呼吸紊乱指数均值
+        self.assertIn("6.4", html)    # 脉搏波速度均值
+        # 日报里这三项仍只在「扩展指标」卡，不挤进关键生理指标表
+        daily_html = render.render_html(_daily())
+        self.assertNotIn("其他指标（周期均值）", daily_html)
+
+    def test_weekly_uses_period_means_not_first_day_in_cards(self):
+        html = render.render_html(_weekly())
+        self.assertIn("平均准备度", html)
+        self.assertIn("本期总览", html)
+        self.assertIn("本期一句话", html)
+        self.assertNotIn("今日总览", html)      # 周报不沿用日报的称呼
+        self.assertIn("本期睡眠", html)
+        self.assertIn("本期活动", html)
+        self.assertIn("较上期变化", html)
 
     def test_kpi_delta_shown_when_previous_exists(self):
         docs = json.loads(json.dumps(FIX))
         docs["daily_sleep"].append({"id": "ds-prev", "day": "2026-11-09", "score": 70})
         html = render.render_html(aggregate.build_daily(docs, D(2026, 11, 10)))
         self.assertIn("较前一日", html)
-        self.assertIn("+12", html)
+        self.assertIn("↑ 12", html)
 
     def test_weekly_lists_missing_days(self):
         html = render.render_html(_weekly())

@@ -125,6 +125,29 @@ class CliTest(unittest.TestCase):
         names = [p.name for p in pathlib.Path(self.tmp.name).iterdir()]
         self.assertTrue(any("weekly" in n for n in names))
 
+    def test_daily_fetches_trailing_window_for_trend(self):
+        """日报的「近 7 天趋势」需要锚点前 6 天：只补拉日键评分族，不拉心率。"""
+        calls = []
+
+        def fake_fetch(endpoint, start, end):
+            calls.append((endpoint, start, end))
+            return []
+
+        with patch("oura.ensure_valid_token", return_value="tok"), \
+             patch("oura.needs_fetch", return_value=True), \
+             patch("oura.fetch_endpoint", side_effect=fake_fetch), \
+             patch("oura.record_range"), \
+             patch("oura.load_cache", return_value={"fetched_at": 0, "fetched_ranges": [],
+                                                    "documents": []}):
+            self._run(["daily", "--date", "2026-11-10"])
+        trend_calls = {(ep, str(start), str(end)) for ep, start, end in calls
+                       if ep in oura.TREND_ENDPOINTS and end == D(2026, 11, 10)}
+        self.assertIn(("sleep", "2026-11-04", "2026-11-10"), trend_calls)
+        self.assertIn(("daily_readiness", "2026-11-04", "2026-11-10"), trend_calls)
+        # 心率只拉当天，不为趋势窗口多拉 6 天的 5 分钟序列
+        hr_windows = {(str(start), str(end)) for ep, start, end in calls if ep == "heartrate"}
+        self.assertEqual(hr_windows, {("2026-11-10", "2026-11-10")})
+
     def test_query_prints_table(self):
         fix = json.loads((pathlib.Path(__file__).resolve().parents[1] / "fixtures"
                           / "daily_full.json").read_text())

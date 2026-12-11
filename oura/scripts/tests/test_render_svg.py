@@ -36,7 +36,7 @@ class SvgTest(unittest.TestCase):
         svg = render.svg_stacked_phases("4411222331")
         self.assertTrue(svg.startswith("<svg"))
         self.assertEqual(svg.count("<rect"), 10)
-        for color in ("#3b82f6", "#64748b", "#a78bfa", "#f5a524"):
+        for color in ("#3b82f6", "#5ec8f8", "#a78bfa", "#f5a524"):
             self.assertIn(color, svg)
 
     def test_line_has_polyline_and_no_script(self):
